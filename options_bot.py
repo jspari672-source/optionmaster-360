@@ -14,7 +14,7 @@ CHAT_ID = os.environ.get("CHAT_ID") or "8614440597"
 
 ANGEL_API_KEY = os.environ.get("ANGEL_API_KEY") or "PWteqQyK"
 ANGEL_CLIENT_ID = os.environ.get("ANGEL_CLIENT_ID") or "J53344693"
-ANGEL_PIN = os.environ.get("ANGEL_PIN") or "1992"
+ANGEL_PIN = os.environ.get("ANGEL_PIN") or "50750"
 ANGEL_TOTP_SECRET = os.environ.get("ANGEL_TOTP_SECRET") or "ZU4PXBTL546UV3AKOJSOK2PPTY"
 
 MIN_ACCURACY_SCORE = 8.5  # Strict 8.5/10 to 10/10 Pro Filter
