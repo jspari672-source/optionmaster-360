@@ -1,0 +1,8 @@
+smartapi-python
+pyotp
+logzero
+websocket-client
+yfinance
+pandas
+numpy
+requests
