@@ -140,42 +140,52 @@ def find_live_low_premium(smartApi, scrip_df, index_name, exchange, spot_price, 
     exp_df = opt_df[opt_df["expiry_dt"] == nearest_expiry].copy()
     exp_df["strike_val"] = exp_df["strike"].astype(float) / 100.0
 
+    # Deeper OTM range for SENSEX/BANKNIFTY so Rs 6-20 option is always found
+    max_pct = 0.06 if index_name == "SENSEX" else 0.08
     atm_strike = round(spot_price / step) * step
+
     if direction == "CE":
         exp_df = exp_df[
-            (exp_df["strike_val"] >= atm_strike + (step * 3)) &
-            (exp_df["strike_val"] <= spot_price * 1.10)
+            (exp_df["strike_val"] >= atm_strike + (step * 4)) &
+            (exp_df["strike_val"] <= spot_price * (1 + max_pct))
         ].sort_values("strike_val", ascending=True)
     else:
         exp_df = exp_df[
-            (exp_df["strike_val"] <= atm_strike - (step * 3)) &
-            (exp_df["strike_val"] >= spot_price * 0.90)
+            (exp_df["strike_val"] <= atm_strike - (step * 4)) &
+            (exp_df["strike_val"] >= spot_price * (1 - max_pct))
         ].sort_values("strike_val", ascending=False)
 
+    # Sample evenly across OTM strikes (max 8 API calls)
+    if len(exp_df) > 8:
+        indices_pick = np.linspace(0, len(exp_df) - 1, 8, dtype=int)
+        exp_df = exp_df.iloc[indices_pick]
+
     matched = []
-    for _, row in exp_df.head(10).iterrows():
+    closest_any = None
+    closest_diff = 9999.0
+
+    for _, row in exp_df.iterrows():
         token = str(row["token"])
         tsym = str(row["symbol"])
         strike_v = float(row["strike_val"])
         ltp = safe_ltp_fetch(smartApi, exchange, tsym, token)
-        if ltp is None:
+        if ltp is None or ltp <= 1.0:
             continue
+
+        diff = abs(ltp - IDEAL_PREMIUM)
+        if diff < closest_diff:
+            closest_diff = diff
+            closest_any = {"symbol": tsym, "strike": strike_v, "ltp": round(ltp, 2), "diff": diff}
+
         if MIN_PREMIUM <= ltp <= MAX_PREMIUM:
-            matched.append({
-                "symbol": tsym,
-                "strike": strike_v,
-                "ltp": round(ltp, 2),
-                "diff": abs(ltp - IDEAL_PREMIUM)
-            })
+            matched.append({"symbol": tsym, "strike": strike_v, "ltp": round(ltp, 2), "diff": diff})
             if len(matched) >= 2:
                 break
-        elif ltp < MIN_PREMIUM:
-            break
 
-    if not matched:
-        return None
-    matched.sort(key=lambda x: x["diff"])
-    return matched[0]
+    if matched:
+        matched.sort(key=lambda x: x["diff"])
+        return matched[0]
+    return closest_any
 
 
 def compute_supertrend(df, period=10, multiplier=3.0):
@@ -210,16 +220,12 @@ def compute_supertrend(df, period=10, multiplier=3.0):
 
 def add_all_indicators(df):
     c = df["close"]
-
     df["ema9"] = c.ewm(span=9, adjust=False).mean()
     df["ema15"] = c.ewm(span=15, adjust=False).mean()
     df["ema50"] = c.ewm(span=50, adjust=False).mean()
-    df["ema200"] = c.ewm(span=200, adjust=False).mean()
 
     df["res_10"] = df["high"].rolling(10).max().shift(1)
     df["sup_10"] = df["low"].rolling(10).min().shift(1)
-    df["res_20"] = df["high"].rolling(20).max().shift(1)
-    df["sup_20"] = df["low"].rolling(20).min().shift(1)
 
     pp = (df["high"].rolling(24).max().shift(1) + df["low"].rolling(24).min().shift(1) + c.shift(1)) / 3.0
     df["pivot"] = pp
@@ -264,7 +270,6 @@ def add_all_indicators(df):
     mdi = 100 * mdm.ewm(alpha=1 / 14, adjust=False).mean() / df["atr"].replace(0, np.nan)
     dx = 100 * (pdi - mdi).abs() / (pdi + mdi).replace(0, np.nan)
     df["adx"] = dx.ewm(alpha=1 / 14, adjust=False).mean()
-
     return df
 
 
@@ -373,7 +378,6 @@ def detect_fibo_golden_pocket(df):
 def detect_sr_and_pivot_signals(df):
     c = df.iloc[-1]
     p = df.iloc[-2]
-
     sr_break_long = (c["close"] > c["res_10"]) and (p["close"] <= p["res_10"])
     sup_bounce_long = (c["low"] <= c["sup_10"] * 1.001) and (c["close"] > c["sup_10"]) and (c["close"] > c["open"])
     pivot_long = ((c["close"] > c["pivot"] and p["close"] <= p["pivot"]) or (c["close"] > c["r1"] and p["close"] <= p["r1"]))
@@ -461,7 +465,6 @@ def analyze_index_10_by_10(smartApi, scrip_df, name, info):
     vwap_short = (c["close"] <= c["vwap"]) or bear_sweep
 
     if adx < 16.0 and not (bull_sweep or bear_sweep):
-        print(f"{name} @ {live_spot}: Sideways (ADX={adx:.1f} < 16) skipped.")
         return None
 
     live_ok_long = live_c["close"] >= (c["close"] - 0.30 * atr)
@@ -488,7 +491,6 @@ def analyze_index_10_by_10(smartApi, scrip_df, name, info):
     )
 
     if not long_confirmed and not short_confirmed:
-        print(f"{name} @ {live_spot}: Scanning A-to-Z Setups (RSI={rsi:.1f}, ADX={adx:.1f})...")
         return None
 
     is_long = long_confirmed
@@ -525,9 +527,7 @@ def analyze_index_10_by_10(smartApi, scrip_df, name, info):
         score += 0.4
 
     final_score = min(round(score, 1), 10.0)
-
     if final_score < MIN_CONFIRM_SCORE:
-        print(f"{name}: Setup mila ({' + '.join(setups)}) par score {final_score}/10 < 8.5 — skipped.")
         return None
 
     setup_text = " + ".join(setups[:4])
@@ -550,21 +550,26 @@ def analyze_index_10_by_10(smartApi, scrip_df, name, info):
 
     if low_opt:
         lp = low_opt["ltp"]
+        sl_pts = round(max(3.0, lp * 0.25), 1)
+        t1_pts = round(max(4.0, lp * 0.35), 1)
+        t2_pts = round(max(7.0, lp * 0.65), 1)
+        t3_pts = round(max(10.5, lp * 1.0), 1)
         lines.extend([
-            "💎 <b>LOW PREMIUM OPTION (Rs 6 - Rs 20 Zone):</b>",
+            "💎 <b>LOW PREMIUM OPTION (LIVE):</b>",
             f"   📌 <b>Strike:</b> <code>{low_opt['symbol']}</code>",
             f"   💰 <b>Entry:</b> <b>Rs {lp}</b>",
-            f"   ⚡ <b>T1:</b> Rs {round(lp+4.0, 2)} (+4.0)",
-            f"   ⚡ <b>T2:</b> Rs {round(lp+7.0, 2)} (+7.0)",
-            f"   ⚡ <b>T3:</b> Rs {round(lp+10.5, 2)} (+10.5)",
-            f"   🛡️ <b>Strict SL:</b> Rs {max(1.0, round(lp-3.0, 2))} (-3.0 pts)",
+            f"   ⚡ <b>T1:</b> Rs {round(lp + t1_pts, 2)} (+{t1_pts})",
+            f"   ⚡ <b>T2:</b> Rs {round(lp + t2_pts, 2)} (+{t2_pts})",
+            f"   ⚡ <b>T3:</b> Rs {round(lp + t3_pts, 2)} (+{t3_pts})",
+            f"   🛡️ <b>Strict SL:</b> Rs {max(1.0, round(lp - sl_pts, 2))} (-{sl_pts} pts)",
             ""
         ])
     else:
         step = info["step"]
-        approx_k = round(live_spot / step) * step + (step * 4 if is_long else -step * 4)
+        approx_k = round(live_spot / step) * step + (step * 5 if is_long else -step * 5)
         lines.extend([
             f"💎 <b>Strike:</b> <code>{name} {int(approx_k)} {direction}</code> (Rs 6-20 range)",
+            "   💰 <b>Entry:</b> Rs 10 - Rs 15 | <b>T1:</b> +4 | <b>T2:</b> +7 | <b>SL:</b> -3 pts",
             ""
         ])
 
@@ -573,7 +578,7 @@ def analyze_index_10_by_10(smartApi, scrip_df, name, info):
         "✅ <b>Confirm:</b> VWAP + Pivot S/R + MACD + Supertrend + EMA 50",
         f"⏰ <b>Time:</b> {t_str}",
         "",
-        "💡 <i>T1 (+4 pts) hit hote hi partial profit book / SL trail karein!</i>"
+        "💡 <i>T1 hit hote hi partial profit book / SL trail karein!</i>"
     ])
 
     return "\n".join(lines), direction
@@ -584,12 +589,10 @@ def main():
     print(f"Scan Time: {abhi.strftime('%d-%m-%Y %I:%M:%S %p IST')}")
 
     if abhi.weekday() >= 5:
-        print("Weekend - Market Closed.")
         return
 
     mins = abhi.hour * 60 + abhi.minute
     if not ((9 * 60 + 15) <= mins <= (15 * 60 + 30)):
-        print("Outside Market Hours (9:15 AM - 3:30 PM IST).")
         return
 
     state = load_state()
@@ -598,13 +601,11 @@ def main():
         return
 
     scrip_df = fetch_angel_scrip_master()
-    send_telegram("✅ <b>OptionMaster 360 Live!</b> NIFTY, BANKNIFTY & SENSEX 8.5-10/10 A-to-Z Scanner Active.")
     start_ts = time.time()
 
     while (time.time() - start_ts) < MAX_SESSION_SEC:
         cur = now_ist()
-        cur_m = cur.hour * 60 + cur.minute
-        if cur_m > (15 * 60 + 30):
+        if (cur.hour * 60 + cur.minute) > (15 * 60 + 30):
             break
 
         for name, info in INDICES.items():
@@ -613,7 +614,6 @@ def main():
                 msg, direction = res
                 cd_key = f"{name}_{direction}"
                 if is_in_cooldown(state, cd_key):
-                    print(f"{cd_key}: Cooldown active — skipped.")
                     continue
                 send_telegram(msg)
                 state["cooldowns"][cd_key] = time.time()
