@@ -25,13 +25,16 @@ INDICES = {
     "SENSEX": {"yf_symbol": "^BSESN", "exchange": "BFO", "step": 100},
 }
 
+
 def send_telegram(msg):
     if not TELEGRAM_TOKEN or not CHAT_ID:
         print("Telegram credentials missing!")
         return
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     payload = {"chat_id": CHAT_ID, "text": msg, "parse_mode": "Markdown"}
-    requests.post(url, json=payload, timeout=15)
+    r = requests.post(url, json=payload, timeout=15)
+    print("Telegram Response:", r.status_code)
+
 
 def angel_login():
     try:
@@ -48,10 +51,12 @@ def angel_login():
         print("Angel One Login Error:", e)
         return None
 
+
 def fetch_angel_scrip_master():
     url = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
     res = requests.get(url, timeout=30)
     return pd.DataFrame(res.json())
+
 
 def find_live_options(smartApi, scrip_df, index_name, exchange, spot_price, direction):
     opt_df = scrip_df[
@@ -110,6 +115,7 @@ def find_live_options(smartApi, scrip_df, index_name, exchange, spot_price, dire
 
     return low_prem_opt, high_prem_opt, atm_opt
 
+
 def calculate_indicators(df):
     df["EMA9"] = df["Close"].ewm(span=9, adjust=False).mean()
     df["EMA15"] = df["Close"].ewm(span=15, adjust=False).mean()
@@ -156,9 +162,11 @@ def calculate_indicators(df):
     df["Liq_Low"] = df["Low"].rolling(20).min().shift(1)
     return df
 
+
 def analyze_index(smartApi, scrip_df, name, info):
     df = yf.download(info["yf_symbol"], period="5d", interval="15m", progress=False)
     if df.empty or len(df) < 55:
+        print(f"{name}: Data insufficient.")
         return None
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
@@ -219,6 +227,7 @@ def analyze_index(smartApi, scrip_df, name, info):
         score += 1.5
 
     if not setup:
+        print(f"{name} @ {spot:.2f}: Abhi koi breakout/SL-hunt setup nahi bana (RSI={rsi:.1f}, ADX={adx:.1f}).")
         return None
 
     # Extra Confirmation Points for 8.5/10 to 10/10 Rating
@@ -236,6 +245,8 @@ def analyze_index(smartApi, scrip_df, name, info):
     if score < MIN_ACCURACY_SCORE:
         print(f"{name}: Setup mila ({setup}) lekin score {score}/10 kam hai — skipped.")
         return None
+
+    print(f"{name}: SIGNAL CONFIRMED ({setup}) — Score {score}/10! Fetching live strikes...")
 
     low_opt, high_opt, atm_opt = find_live_options(
         smartApi, scrip_df, name, info["exchange"], spot, direction
@@ -302,9 +313,11 @@ def analyze_index(smartApi, scrip_df, name, info):
     )
     return msg
 
+
 def main():
     ist = timezone(timedelta(hours=5, minutes=30))
     now = datetime.now(ist)
+    print(f"Scan Time: {now.strftime('%d-%m-%Y %I:%M:%S %p IST')}")
 
     if now.weekday() >= 5:
         print("Weekend - Indian Options Market Closed.")
@@ -328,6 +341,7 @@ def main():
         res = analyze_index(smartApi, scrip_df, name, info)
         if res:
             send_telegram(res)
+
 
 if __name__ == "__main__":
     main()
