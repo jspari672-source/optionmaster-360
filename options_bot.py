@@ -10,12 +10,6 @@ from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from SmartApi import SmartConnect
 
-# ========================================================
-# OPTIONMASTER 360 PRO SMC BOT (A-TO-Z COINPULSE 360 ENGINE)
-# Setups: EMA 9/15 Cross/Bounce | SR(10) Breakout | Liquidity Sweep |
-#         Bullish/Bearish Engulfing | FVG Retest | Fibo 50%-61.8% Golden Pocket
-# ========================================================
-
 BASE_DIR = Path(__file__).resolve().parent
 STATE_FILE = BASE_DIR / "option_state.json"
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -28,8 +22,8 @@ ANGEL_CLIENT_ID = (os.environ.get("ANGEL_CLIENT_ID") or "J53344693").strip()
 ANGEL_PIN = (os.environ.get("ANGEL_PIN") or "50750").strip()
 ANGEL_TOTP_SECRET = (os.environ.get("ANGEL_TOTP_SECRET") or "ZU4PXBTL546UV3AKOJSOK2PPTY").strip()
 
-MIN_ACCURACY_SCORE = 8.5  # Strict 8.5/10 to 10/10 Pro Confirm Filter
-COOLDOWN_MINUTES = 45     # Ek index par 45 min baad naya signal
+MIN_ACCURACY_SCORE = 8.5
+COOLDOWN_MINUTES = 45
 
 INDICES = {
     "NIFTY": {"yf_symbol": "^NSEI", "exchange": "NFO", "step": 50},
@@ -37,10 +31,6 @@ INDICES = {
     "SENSEX": {"yf_symbol": "^BSESN", "exchange": "BFO", "step": 100},
 }
 
-
-# ========================================================
-# STATE & COOLDOWN MANAGEMENT
-# ========================================================
 
 def load_state():
     today_str = datetime.now(IST).strftime("%Y-%m-%d")
@@ -71,10 +61,6 @@ def is_in_cooldown(state, key):
     return (time.time() - last_ts) < (COOLDOWN_MINUTES * 60)
 
 
-# ========================================================
-# TELEGRAM & ANGEL ONE SMARTAPI
-# ========================================================
-
 def send_telegram(msg):
     print(msg)
     if not TELEGRAM_TOKEN or not CHAT_ID:
@@ -97,9 +83,8 @@ def angel_login():
         if data.get("status"):
             print("Angel One SmartAPI Login Successful!")
             return smartApi
-        else:
-            print("Angel One Login Failed:", data)
-            return None
+        print("Angel One Login Failed:", data)
+        return None
     except Exception as e:
         print("Angel One Login Error:", e)
         return None
@@ -133,7 +118,6 @@ def find_live_options(smartApi, scrip_df, index_name, exchange, spot_price, dire
     exp_df = opt_df[opt_df["expiry_dt"] == nearest_expiry].copy()
     exp_df["strike_val"] = exp_df["strike"].astype(float) / 100.0
 
-    # Filter OTM/ATM strikes in 12% range for Low-Premium (Rs 5 - Rs 11.5)
     if direction == "CE":
         exp_df = exp_df[
             (exp_df["strike_val"] >= spot_price * 0.99) &
@@ -173,10 +157,6 @@ def find_live_options(smartApi, scrip_df, index_name, exchange, spot_price, dire
     return low_prem_opt, atm_opt
 
 
-# ========================================================
-# INDICATORS: EMA 9/15/50 + SR CHANNEL + MACD + SUPERTREND + ADX
-# ========================================================
-
 def compute_supertrend(df, period=10, multiplier=3.0):
     hl2 = (df["high"] + df["low"]) / 2.0
     atr = df["atr"]
@@ -209,32 +189,26 @@ def compute_supertrend(df, period=10, multiplier=3.0):
 
 def add_indicators(df):
     c = df["close"]
-
-    # EMA 9, EMA 15 & EMA 50
     df["ema9"] = c.ewm(span=9, adjust=False).mean()
     df["ema15"] = c.ewm(span=15, adjust=False).mean()
     df["ema50"] = c.ewm(span=50, adjust=False).mean()
 
-    # SR Channel (10) & Liquidity Pool (20)
     df["res_channel"] = df["high"].rolling(10).max().shift(1)
     df["sup_channel"] = df["low"].rolling(10).min().shift(1)
     df["liq_high"] = df["high"].rolling(20).max().shift(1)
     df["liq_low"] = df["low"].rolling(20).min().shift(1)
 
-    # MACD (12, 26, 9)
     ema12 = c.ewm(span=12, adjust=False).mean()
     ema26 = c.ewm(span=26, adjust=False).mean()
     df["macd"] = ema12 - ema26
     df["macd_sig"] = df["macd"].ewm(span=9, adjust=False).mean()
 
-    # RSI 14
     delta = c.diff()
     gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
     loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
     rs = gain / loss.replace(0, np.nan)
     df["rsi"] = 100 - (100 / (1 + rs))
 
-    # ATR 14
     prev_c = c.shift(1)
     tr = pd.concat([
         df["high"] - df["low"],
@@ -243,10 +217,8 @@ def add_indicators(df):
     ], axis=1).max(axis=1)
     df["atr"] = tr.ewm(alpha=1/14, adjust=False).mean()
 
-    # Supertrend (10, 3)
     df = compute_supertrend(df, period=10, multiplier=3.0)
 
-    # ADX 14
     up = df["high"].diff()
     dn = -df["low"].diff()
     pdm = pd.Series(np.where((up > dn) & (up > 0), up, 0.0), index=df.index)
@@ -255,13 +227,8 @@ def add_indicators(df):
     mdi = 100 * mdm.ewm(alpha=1/14, adjust=False).mean() / df["atr"].replace(0, np.nan)
     dx = 100 * (pdi - mdi).abs() / (pdi + mdi).replace(0, np.nan)
     df["adx"] = dx.ewm(alpha=1/14, adjust=False).mean()
-
     return df
 
-
-# ========================================================
-# COINPULSE 360 A-TO-Z PRO SMC DETECTORS
-# ========================================================
 
 def ema_9_15_crossed(df, direction="LONG", lookback=5):
     for i in range(1, lookback + 1):
@@ -277,12 +244,10 @@ def ema_9_15_crossed(df, direction="LONG", lookback=5):
 
 
 def detect_liquidity_sweep(df):
-    """Operator SL Hunting / Fake-Out Reversal"""
     c1 = df.iloc[-1]
     c2 = df.iloc[-2]
     sup = c1["sup_channel"]
     res = c1["res_channel"]
-
     bull_sweep = (
         ((c1["low"] < sup and c1["close"] > sup) or (c2["low"] < sup and c2["close"] > sup))
         and c1["close"] > c1["open"]
@@ -295,14 +260,12 @@ def detect_liquidity_sweep(df):
 
 
 def detect_engulfing(df):
-    """Bullish & Bearish Engulfing (Institutional Order Block)"""
     c = df.iloc[-1]
     p = df.iloc[-2]
     p_body = abs(p["close"] - p["open"])
     c_body = abs(c["close"] - c["open"])
     if p_body <= 0:
         return False, False
-
     bull_engulf = (
         p["close"] < p["open"]
         and c["close"] > c["open"]
@@ -321,34 +284,28 @@ def detect_engulfing(df):
 
 
 def detect_fvg_retest(df):
-    """Fair Value Gap (FVG) Imbalance Retest & Bounce"""
     c = df.iloc[-1]
     bull_fvg = False
     bear_fvg = False
-
     for idx in range(len(df) - 7, len(df) - 2):
         if idx < 2:
             continue
         c1_fvg = df.iloc[idx - 2]
         c3_fvg = df.iloc[idx]
-
         if c3_fvg["low"] > c1_fvg["high"]:
             gap_low = c1_fvg["high"]
             gap_high = c3_fvg["low"]
             if c["low"] <= gap_high and c["close"] > gap_low and c["close"] > c["open"]:
                 bull_fvg = True
-
         if c3_fvg["high"] < c1_fvg["low"]:
             gap_high = c1_fvg["low"]
             gap_low = c3_fvg["high"]
             if c["high"] >= gap_low and c["close"] < gap_high and c["close"] < c["open"]:
                 bear_fvg = True
-
     return bull_fvg, bear_fvg
 
 
 def detect_fibo_golden_pocket(df):
-    """Fibonacci 50% - 61.8% Golden Pocket Pullback"""
     recent = df.iloc[-25:-1]
     c = df.iloc[-1]
     swing_high = recent["high"].max()
@@ -356,7 +313,6 @@ def detect_fibo_golden_pocket(df):
     swing_range = swing_high - swing_low
     if swing_range <= 0:
         return False, False
-
     fib_long_top = swing_high - (0.382 * swing_range)
     fib_long_bot = swing_high - (0.650 * swing_range)
     bull_fibo = (
@@ -365,7 +321,6 @@ def detect_fibo_golden_pocket(df):
         and c["close"] > c["open"]
         and c["close"] >= c["ema15"]
     )
-
     fib_short_bot = swing_low + (0.382 * swing_range)
     fib_short_top = swing_low + (0.650 * swing_range)
     bear_fibo = (
@@ -374,13 +329,8 @@ def detect_fibo_golden_pocket(df):
         and c["close"] < c["open"]
         and c["close"] <= c["ema15"]
     )
-
     return bull_fibo, bear_fibo
 
-
-# ========================================================
-# MAIN CONFIRMATION ENGINE (A-TO-Z SMC + LOW PREMIUM STRIKE)
-# ========================================================
 
 def analyze_index(smartApi, scrip_df, name, info):
     df = yf.download(info["yf_symbol"], period="5d", interval="15m", progress=False)
@@ -391,7 +341,6 @@ def analyze_index(smartApi, scrip_df, name, info):
         df.columns = df.columns.get_level_values(0)
 
     df.columns = [str(col).lower() for col in df.columns]
-    # Use completed candles (drop incomplete live forming candle if needed, keep latest closed)
     if len(df) > 60:
         df = df.iloc[:-1].reset_index(drop=True)
 
@@ -410,7 +359,6 @@ def analyze_index(smartApi, scrip_df, name, info):
     liq_high = float(c15["liq_high"])
     liq_low = float(c15["liq_low"])
 
-    # 1. Anti-FOMO / Over-Extended Candle Filter
     c_range = c15["high"] - c15["low"]
     c_body = abs(c15["close"] - c15["open"])
     if c_range <= 0 or (c_body / c_range) < 0.30:
@@ -420,7 +368,6 @@ def analyze_index(smartApi, scrip_df, name, info):
         print(f"{name} @ {spot:.2f}: Over-extended FOMO candle skipped.")
         return None
 
-    # 2. Classic Setups: EMA 9/15 Cross/Bounce + SR(10) Breakout
     ema_cross_long = ema_9_15_crossed(df, "LONG", lookback=5) and (c15["ema9"] > c15["ema15"])
     ema_cross_short = ema_9_15_crossed(df, "SHORT", lookback=5) and (c15["ema9"] < c15["ema15"])
 
@@ -430,7 +377,6 @@ def analyze_index(smartApi, scrip_df, name, info):
     ema_push_long = (c15["ema9"] > c15["ema15"]) and (c15["close"] > c15["ema9"]) and (p15["close"] <= p15["ema9"])
     ema_push_short = (c15["ema9"] < c15["ema15"]) and (c15["close"] < c15["ema9"]) and (p15["close"] >= p15["ema9"])
 
-    # 3. Pro SMC Setups: Sweep + Engulfing + FVG + Fibo 61.8%
     bull_sweep, bear_sweep = detect_liquidity_sweep(df)
     bull_engulf, bear_engulf = detect_engulfing(df)
     bull_fvg, bear_fvg = detect_fvg_retest(df)
@@ -442,7 +388,6 @@ def analyze_index(smartApi, scrip_df, name, info):
     trigger_long = ema_cross_long or sr_break_long or ema_push_long or smc_long
     trigger_short = ema_cross_short or sr_break_short or ema_push_short or smc_short
 
-    # 4. Trend & Momentum Confirmation (MACD + Supertrend + EMA 50 + ADX)
     macd_long = (c15["macd"] > c15["macd_sig"]) or bull_sweep or bull_engulf
     macd_short = (c15["macd"] < c15["macd_sig"]) or bear_sweep or bear_engulf
 
@@ -477,7 +422,6 @@ def analyze_index(smartApi, scrip_df, name, info):
     is_long = long_confirmed
     direction = "CE" if is_long else "PE"
 
-    # Build Setup Labels & Calculate Strict Accuracy Score
     setups = []
     score = 7.5
 
@@ -531,33 +475,89 @@ def analyze_index(smartApi, scrip_df, name, info):
         icon = "🔴"
         sl_zone_info = f"Sellers SL ({liq_high:.1f}) safe | Target Liquidity ({liq_low:.1f})"
 
+    lines = [
+        f"{icon} *OPTIONMASTER 360 PRO — CONFIRM SIGNAL ({score}/10)*",
+        "",
+        f"📊 *Index:* {name} | *Action:* *{action_label}*",
+        f"⭐ *Accuracy:* *{score}/10* | ADX: {adx:.1f} | RSI: {rsi:.1f}",
+        "",
+        "📐 *PRO SMC SETUP:*",
+        f"   👉 *{setup_text}*",
+        "",
+        "🔍 *LIQUIDITY ZONE:*",
+        f"   👉 {sl_zone_info}",
+        "",
+        f"🎯 *Spot:* {spot:.2f} | ⚡ *T1:* {t1:.2f} | 🛡️ *SL:* {sl:.2f}",
+        ""
+    ]
+
     if low_opt:
         lp = low_opt["ltp"]
-        low_block = (
-            f"💎 *LOW PREMIUM OPTION (₹5–₹11.5 OTM):*\n"
-            f"   📌 *Strike:* `{low_opt['symbol']}`\n"
-            f"   🎯 *Live Entry:* *₹{lp:.2f}*\n"
-            f"   ⚡ *Targets:* ₹{lp+4:.1f} → ₹{lp+6.5:.1f} → ₹{lp+9:.1f}\n"
-            f"   🛡️ *Strict SL:* ₹{max(1.0, lp-2.5):.1f} (-2.5 pts)\n\n"
-        )
+        lines.extend([
+            "💎 *LOW PREMIUM OPTION (Rs 5 - Rs 11.5 OTM):*",
+            f"   📌 *Strike:* `{low_opt['symbol']}`",
+            f"   🎯 *Live Entry:* *Rs {lp:.2f}*",
+            f"   ⚡ *Targets:* Rs {lp+4:.1f} -> Rs {lp+6.5:.1f} -> Rs {lp+9:.1f}",
+            f"   🛡️ *Strict SL:* Rs {max(1.0, lp-2.5):.1f} (-2.5 pts)",
+            ""
+        ])
     else:
         step = info["step"]
         approx_strike = round(spot / step) * step + (step * 4 if is_long else -step * 4)
-        low_block = f"💎 *LOW PREMIUM OPTION:* `{name} {int(approx_strike)} {direction}` (₹6–₹10 range check karein)\n\n"
+        lines.extend([
+            f"💎 *LOW PREMIUM OPTION:* `{name} {int(approx_strike)} {direction}` (Rs 6-10 range check karein)",
+            ""
+        ])
 
-    atm_line = (
-        f"⚖️ *ATM Reference:* `{atm_opt['symbol']}` @ *₹{atm_opt['ltp']:.2f}*\n"
-        if atm_opt else ""
-    )
+    if atm_opt:
+        lines.append(f"⚖️ *ATM Reference:* `{atm_opt['symbol']}` @ *Rs {atm_opt['ltp']:.2f}*")
 
     now_str = datetime.now(IST).strftime("%d-%m-%Y %I:%M %p IST")
+    lines.extend([
+        "✅ *Confirm:* MACD + Supertrend + EMA 50",
+        f"⏰ *Time:* {now_str}",
+        "",
+        "💡 _Target 1 (Rs 4+ gain) aate hi profit book / trail karein!_"
+    ])
 
-    msg = (
-        f"{icon} *OPTIONMASTER 360 PRO — CONFIRM SIGNAL ({score}/10)*\n\n"
-        f"📊 *Index:* {name} | *Action:* *{action_label}*\n"
-        f"⭐ *Accuracy:* *{score}/10* | ADX: {adx:.1f} | RSI: {rsi:.1f}\n\n"
-        f"📐 *PRO SMC SETUP:*\n"
-        f"   👉 *{setup_text}*\n\n"
-        f"🔍 *LIQUIDITY ZONE:*\n"
-        f"   👉 {sl_zone_info}\n\n"
-        f"🎯 *Spot:* {spot:.2f} | ⚡ *T1:* {t1:.2f}
+    return "\n".join(lines), direction
+
+
+def main():
+    now = datetime.now(IST)
+    print(f"Scan Time: {now.strftime('%d-%m-%Y %I:%M:%S %p IST')}")
+
+    if now.weekday() >= 5:
+        print("Weekend - Indian Options Market Closed.")
+        return
+
+    current_time = now.time()
+    market_open = datetime.strptime("09:15", "%H:%M").time()
+    market_close = datetime.strptime("15:30", "%H:%M").time()
+
+    if not (market_open <= current_time <= market_close):
+        print("Outside Indian Market Hours (9:15 AM - 3:30 PM IST).")
+        return
+
+    state = load_state()
+    smartApi = angel_login()
+    if not smartApi:
+        return
+
+    scrip_df = fetch_angel_scrip_master()
+
+    for name, info in INDICES.items():
+        res = analyze_index(smartApi, scrip_df, name, info)
+        if res:
+            msg, direction = res
+            cd_key = f"{name}_{direction}"
+            if is_in_cooldown(state, cd_key):
+                print(f"{cd_key}: Cooldown active (45 mins) — duplicate signal skipped.")
+                continue
+            send_telegram(msg)
+            state["cooldowns"][cd_key] = time.time()
+            save_state(state)
+
+
+if __name__ == "__main__":
+    main()
