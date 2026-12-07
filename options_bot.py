@@ -21,13 +21,11 @@ ANGEL_CLIENT_ID = (os.environ.get("ANGEL_CLIENT_ID") or "J53344693").strip()
 ANGEL_PIN = (os.environ.get("ANGEL_PIN") or os.environ.get("ANGEL_PASSWORD") or "1992").strip()
 ANGEL_TOTP_SECRET = (os.environ.get("ANGEL_TOTP_SECRET") or "ZU4PXBTL546UV3AKOJSOK2PPTY").strip()
 
-# Low Premium Target Zone: Rs 6, 8, 10, 11, 13, 15, 20
 MIN_PREMIUM = 5.5
 MAX_PREMIUM = 20.5
 IDEAL_PREMIUM = 11.5
 
-# Strict 9.0/10 to 10/10 High-Accuracy Confirm Filter
-MIN_CONFIRM_SCORE = 9.0
+MIN_CONFIRM_SCORE = 8.5
 COOLDOWN_MINUTES = 30
 MAX_SESSION_SEC = 300
 
@@ -180,11 +178,6 @@ def find_live_low_premium(smartApi, scrip_df, index_name, exchange, spot_price, 
     return matched[0]
 
 
-# ========================================================
-# A-TO-Z INDICATORS: EMA 9/15/50/200 + PIVOT S/R + BB +
-#                    VWAP + MACD + SUPERTREND + RSI + ADX
-# ========================================================
-
 def compute_supertrend(df, period=10, multiplier=3.0):
     hl2 = (df["high"] + df["low"]) / 2.0
     atr = df["atr"]
@@ -218,13 +211,11 @@ def compute_supertrend(df, period=10, multiplier=3.0):
 def add_all_indicators(df):
     c = df["close"]
 
-    # 1. Multi-EMA Trend Stack (9, 15, 50, 200)
     df["ema9"] = c.ewm(span=9, adjust=False).mean()
     df["ema15"] = c.ewm(span=15, adjust=False).mean()
     df["ema50"] = c.ewm(span=50, adjust=False).mean()
     df["ema200"] = c.ewm(span=200, adjust=False).mean()
 
-    # 2. Support & Resistance Channels (10 & 20) + Classic Pivot Points
     df["res_10"] = df["high"].rolling(10).max().shift(1)
     df["sup_10"] = df["low"].rolling(10).min().shift(1)
     df["res_20"] = df["high"].rolling(20).max().shift(1)
@@ -235,35 +226,26 @@ def add_all_indicators(df):
     df["r1"] = (2 * pp) - df["low"].rolling(24).min().shift(1)
     df["s1"] = (2 * pp) - df["high"].rolling(24).max().shift(1)
 
-    # 3. Bollinger Bands (20, 2)
     bb_mid = c.rolling(20).mean()
     bb_std = c.rolling(20).std()
     df["bb_upper"] = bb_mid + (2.0 * bb_std)
     df["bb_lower"] = bb_mid - (2.0 * bb_std)
 
-    # 4. VWAP (Rolling Intraday Proxy)
     tp = (df["high"] + df["low"] + c) / 3.0
     vol = df["volume"].replace(0, 1.0)
     df["vwap"] = (tp * vol).rolling(20).sum() / vol.rolling(20).sum()
 
-    # 5. MACD (12, 26, 9)
     ema12 = c.ewm(span=12, adjust=False).mean()
     ema26 = c.ewm(span=26, adjust=False).mean()
     df["macd"] = ema12 - ema26
     df["macd_sig"] = df["macd"].ewm(span=9, adjust=False).mean()
 
-    # 6. RSI (14) & Stochastic RSI
     delta = c.diff()
     gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
     loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
     rs = gain / loss.replace(0, np.nan)
     df["rsi"] = 100 - (100 / (1 + rs))
 
-    rsi_min = df["rsi"].rolling(14).min()
-    rsi_max = df["rsi"].rolling(14).max()
-    df["stoch_rsi"] = 100 * (df["rsi"] - rsi_min) / (rsi_max - rsi_min).replace(0, np.nan)
-
-    # 7. ATR (14) + Supertrend (10, 3) + ADX (14)
     prev_c = c.shift(1)
     tr = pd.concat([
         df["high"] - df["low"],
@@ -285,10 +267,6 @@ def add_all_indicators(df):
 
     return df
 
-
-# ========================================================
-# PRO SMC & PRICE ACTION PATTERN DETECTORS
-# ========================================================
 
 def ema_9_15_crossed(df, direction="LONG", lookback=4):
     for i in range(1, lookback + 1):
@@ -396,22 +374,16 @@ def detect_sr_and_pivot_signals(df):
     c = df.iloc[-1]
     p = df.iloc[-2]
 
-    # Resistance Breakout or Support Bounce (LONG)
     sr_break_long = (c["close"] > c["res_10"]) and (p["close"] <= p["res_10"])
     sup_bounce_long = (c["low"] <= c["sup_10"] * 1.001) and (c["close"] > c["sup_10"]) and (c["close"] > c["open"])
     pivot_long = ((c["close"] > c["pivot"] and p["close"] <= p["pivot"]) or (c["close"] > c["r1"] and p["close"] <= p["r1"]))
 
-    # Support Breakdown or Resistance Rejection (SHORT)
     sr_break_short = (c["close"] < c["sup_10"]) and (p["close"] >= p["sup_10"])
     res_reject_short = (c["high"] >= c["res_10"] * 0.999) and (c["close"] < c["res_10"]) and (c["close"] < c["open"])
     pivot_short = ((c["close"] < c["pivot"] and p["close"] >= p["pivot"]) or (c["close"] < c["s1"] and p["close"] >= p["s1"]))
 
     return (sr_break_long or sup_bounce_long or pivot_long), (sr_break_short or res_reject_short or pivot_short)
 
-
-# ========================================================
-# MAIN 10/10 CONFLUENCE SCANNER ENGINE
-# ========================================================
 
 def analyze_index_10_by_10(smartApi, scrip_df, name, info):
     abhi = now_ist()
@@ -457,15 +429,13 @@ def analyze_index_10_by_10(smartApi, scrip_df, name, info):
     rsi = float(c["rsi"])
     adx = float(c["adx"])
 
-    # Anti-Doji & Anti-FOMO Spike Filter
     c_range = c["high"] - c["low"]
     c_body = abs(c["close"] - c["open"])
-    if c_range <= 0 or (c_body / c_range) < 0.32:
+    if c_range <= 0 or (c_body / c_range) < 0.30:
         return None
     if c_body > (2.1 * atr):
         return None
 
-    # 1. All Setups Detection
     ema_cross_long = (ema_9_15_crossed(df_closed, "LONG", lookback=4) or (c["close"] > c["ema9"] and p["close"] <= p["ema9"])) and (c["ema9"] > c["ema15"])
     ema_cross_short = (ema_9_15_crossed(df_closed, "SHORT", lookback=4) or (c["close"] < c["ema9"] and p["close"] >= p["ema9"])) and (c["ema9"] < c["ema15"])
 
@@ -481,18 +451,17 @@ def analyze_index_10_by_10(smartApi, scrip_df, name, info):
     trigger_long = ema_cross_long or sr_pivot_long or bull_sweep or bull_engulf or bull_fvg or bull_fibo or bb_break_long
     trigger_short = ema_cross_short or sr_pivot_short or bear_sweep or bear_engulf or bear_fvg or bear_fibo or bb_break_short
 
-    # 2. Multi-Indicator Confirmation Filters
     macd_long = (c["macd"] > c["macd_sig"]) or bull_sweep or bull_engulf
     macd_short = (c["macd"] < c["macd_sig"]) or bear_sweep or bear_engulf
 
-    trend_long = ((c["supertrend_dir"] == 1) and (c["close"] > c["ema50"])) or bull_sweep
-    trend_short = ((c["supertrend_dir"] == -1) and (c["close"] < c["ema50"])) or bear_sweep
+    trend_long = (c["supertrend_dir"] == 1) or (c["close"] > c["ema50"]) or bull_sweep
+    trend_short = (c["supertrend_dir"] == -1) or (c["close"] < c["ema50"]) or bear_sweep
 
     vwap_long = (c["close"] >= c["vwap"]) or bull_sweep
     vwap_short = (c["close"] <= c["vwap"]) or bear_sweep
 
-    if adx < 17.0 and not (bull_sweep or bear_sweep):
-        print(f"{name} @ {live_spot}: Sideways (ADX={adx:.1f} < 17) skipped.")
+    if adx < 16.0 and not (bull_sweep or bear_sweep):
+        print(f"{name} @ {live_spot}: Sideways (ADX={adx:.1f} < 16) skipped.")
         return None
 
     live_ok_long = live_c["close"] >= (c["close"] - 0.30 * atr)
@@ -505,7 +474,7 @@ def analyze_index_10_by_10(smartApi, scrip_df, name, info):
         and vwap_long
         and live_ok_long
         and c["close"] > c["open"]
-        and (44 <= rsi <= 72)
+        and (42 <= rsi <= 73)
     )
 
     short_confirmed = (
@@ -515,19 +484,18 @@ def analyze_index_10_by_10(smartApi, scrip_df, name, info):
         and vwap_short
         and live_ok_short
         and c["close"] < c["open"]
-        and (28 <= rsi <= 56)
+        and (27 <= rsi <= 58)
     )
 
     if not long_confirmed and not short_confirmed:
-        print(f"{name} @ {live_spot}: Scanning 10/10 A-to-Z Setups (RSI={rsi:.1f}, ADX={adx:.1f})...")
+        print(f"{name} @ {live_spot}: Scanning A-to-Z Setups (RSI={rsi:.1f}, ADX={adx:.1f})...")
         return None
 
     is_long = long_confirmed
     direction = "CE" if is_long else "PE"
 
-    # 3. Confluence Scoring System (Requires 9.0/10 to 10/10)
     setups = []
-    score = 7.5
+    score = 7.6
 
     if (is_long and bull_sweep) or (not is_long and bear_sweep):
         setups.append("SMC Liquidity Sweep")
@@ -553,13 +521,13 @@ def analyze_index_10_by_10(smartApi, scrip_df, name, info):
 
     if (is_long and c["close"] > c["vwap"]) or (not is_long and c["close"] < c["vwap"]):
         score += 0.4
-    if adx >= 21:
+    if adx >= 20:
         score += 0.4
 
     final_score = min(round(score, 1), 10.0)
 
     if final_score < MIN_CONFIRM_SCORE:
-        print(f"{name}: Setup mila ({' + '.join(setups)}) par score {final_score}/10 < 9.0 — skipped.")
+        print(f"{name}: Setup mila ({' + '.join(setups)}) par score {final_score}/10 < 8.5 — skipped.")
         return None
 
     setup_text = " + ".join(setups[:4])
@@ -630,6 +598,7 @@ def main():
         return
 
     scrip_df = fetch_angel_scrip_master()
+    send_telegram("✅ <b>OptionMaster 360 Live!</b> NIFTY, BANKNIFTY & SENSEX 8.5-10/10 A-to-Z Scanner Active.")
     start_ts = time.time()
 
     while (time.time() - start_ts) < MAX_SESSION_SEC:
