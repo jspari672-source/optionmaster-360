@@ -1,27 +1,36 @@
-name: OptionMaster 360 Auto Scanner
+name: OptionMaster 360 Live Market Scanner
 
 on:
   schedule:
-    - cron: '*/15 * * * *'
-    - cron: '*/20 * * * *'
+    # Mon-Fri 9:15 AM IST to 3:30 PM IST (03:45 to 10:00 UTC) every 5 minutes
+    - cron: '*/5 3-10 * * 1-5'
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
-  run-bot:
+  scan-options:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
+      - name: Checkout Code
         uses: actions/checkout@v4
 
-      - name: Set up Python
+      - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
-      - name: Install dependencies
-        run: |
-          pip install -r requirements.txt
+      - name: Install Libraries
+        run: pip install pandas yfinance requests numpy pytz
 
-      - name: Run OptionMaster 360 Bot
+      - name: Run Live Option Chart Scanner
+        run: python option_bot.py
+
+      - name: Save Signal History
         run: |
-          python options_bot.py
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
+          git add sent_option_signals.json || true
+          git commit -m "Update option signal history" || true
+          git push || true
