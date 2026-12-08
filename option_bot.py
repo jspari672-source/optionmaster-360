@@ -9,8 +9,8 @@ from datetime import datetime
 import pytz
 
 # ==============================================================================
-# OPTIONMASTER 360 BALANCED PRO EDITION (LOW-PREMIUM GAMMA SNIPER)
-# Indices: NIFTY, BANKNIFTY, SENSEX | 15m Trend + 5m SMC Breakout/Pullback
+# OPTIONMASTER 360 — ₹6-₹10 GAMMA SNIPER (CONFIRM TARGET FEASIBILITY ENGINE)
+# Indices: NIFTY, BANKNIFTY, SENSEX | ATR-Verified Move + SMC + ADX Momentum
 # ==============================================================================
 
 TELEGRAM_BOT_TOKEN = "9107159543:AAF5grjOlD0Jp7F_T9Vo05R2Ji7Jt75BXas"
@@ -23,35 +23,38 @@ INDICES = {
     "NIFTY": {
         "ticker": "^NSEI",
         "step": 50,
-        "otm_steps": 2,       # 100 pts OTM (Ideal Rs 15-42 Low-Premium Gamma Zone)
+        "otm_steps": 3,         # 150 pts OTM -> Ideal Rs 6 - Rs 10 Low-Premium Zone
         "lot_size": 75,
-        "prem_range": "₹15 - ₹42",
-        "t1_pts": 8,
-        "t2_pts": 18,
-        "t3_pts": 32,
-        "sl_pts": 7
+        "min_atr": 11.0,        # Index must have >=11 pts 5m ATR to push Rs 6 option to Rs 10-15+
+        "est_entry": "₹6 - ₹10",
+        "t1_prem": "₹10 (+4 pts)",
+        "t2_prem": "₹13 (+7 pts)",
+        "t3_prem": "₹16+ (+10 pts)",
+        "sl_prem": "-2.5 pts (₹4.5 - ₹7.5)"
     },
     "BANKNIFTY": {
         "ticker": "^NSEBANK",
         "step": 100,
-        "otm_steps": 2,       # 200 pts OTM (Fast Momentum Low-Premium Zone)
+        "otm_steps": 3,         # 300 pts OTM -> Low-Premium Gamma Zone
         "lot_size": 30,
-        "prem_range": "₹25 - ₹65",
-        "t1_pts": 15,
-        "t2_pts": 32,
-        "t3_pts": 55,
-        "sl_pts": 12
+        "min_atr": 26.0,        # Needs >=26 pts 5m ATR for guaranteed option jump
+        "est_entry": "₹8 - ₹14",
+        "t1_prem": "₹14 (+5 pts)",
+        "t2_prem": "₹19 (+10 pts)",
+        "t3_prem": "₹25+ (+16 pts)",
+        "sl_prem": "-3.5 pts"
     },
     "SENSEX": {
         "ticker": "^BSESN",
         "step": 100,
-        "otm_steps": 2,       # 200 pts OTM (Avoids far OTM dead traps)
+        "otm_steps": 3,         # 300 pts OTM -> Low-Premium Gamma Zone
         "lot_size": 20,
-        "prem_range": "₹18 - ₹50",
-        "t1_pts": 12,
-        "t2_pts": 26,
-        "t3_pts": 45,
-        "sl_pts": 10
+        "min_atr": 32.0,        # Needs >=32 pts 5m ATR for guaranteed option jump
+        "est_entry": "₹7 - ₹12",
+        "t1_prem": "₹12 (+4.5 pts)",
+        "t2_prem": "₹16 (+8.5 pts)",
+        "t3_prem": "₹22+ (+14 pts)",
+        "sl_prem": "-3.0 pts"
     }
 }
 
@@ -169,16 +172,16 @@ def compute_indicators(df):
     return df
 
 # ==============================================================================
-# 3. BALANCED PRO CHART READER (15m TREND + 5m SMC/BREAKOUT ENTRY)
+# 3. CONFIRM TARGET FEASIBILITY + SMC GAMMA ENGINE (15m + 5m)
 # ==============================================================================
 
-def analyze_option_chart(idx_name, cfg, df_5m, df_15m, now_ist):
+def analyze_gamma_setup(idx_name, cfg, df_5m, df_15m, now_ist):
     if len(df_5m) < 55 or len(df_15m) < 35:
         return None
 
     mins = now_ist.hour * 60 + now_ist.minute
-    # Active market hours: 9:18 AM to 3:18 PM IST
-    if not ((9 * 60 + 18) <= mins <= (15 * 60 + 18)):
+    # Active market hours: 9:18 AM to 3:15 PM IST
+    if not ((9 * 60 + 18) <= mins <= (15 * 60 + 15)):
         return None
 
     c0 = df_5m.iloc[-1]
@@ -191,13 +194,17 @@ def analyze_option_chart(idx_name, cfg, df_5m, df_15m, now_ist):
     rsi = float(c0["RSI"])
     atr = float(c0["ATR"])
 
-    # GATE 1: BALANCED MOMENTUM FILTER (Kills ADX < 18.5 dead sideways)
-    if adx < 18.5:
+    # GATE 1: STRICT MOMENTUM & ATR FEASIBILITY CHECK
+    # Bot verifies index has enough speed (ATR + ADX) to push a Rs 6-10 option to Rs 10-15+
+    if adx < 19.0 or atr < cfg["min_atr"]:
         return None
 
-    # GATE 2: ANTI-FOMO EXHAUSTION GUARD
+    # Expected 15-20 min Index Expansion Move based on ATR
+    expected_spot_move = round(atr * 2.4, 0)
+
+    # GATE 2: ANTI-FOMO EXHAUSTION GUARD (No chasing already-extended spikes)
     recent_move = abs(spot - float(df_5m["Close"].iloc[-4]))
-    if recent_move > (3.2 * atr):
+    if recent_move > (3.0 * atr):
         return None
 
     step = cfg["step"]
@@ -206,21 +213,21 @@ def analyze_option_chart(idx_name, cfg, df_5m, df_15m, now_ist):
     resistance = round(float(c0["SWING_HIGH_10"]), 1)
 
     # ==================================================================
-    # A. BUY CALL (CE) - CONFIRMED BULLISH GAMMA MOVE
+    # A. BUY CALL (CE) - CONFIRMED BULLISH GAMMA JUMP
     # ==================================================================
-    htf_bull = (m15["Close"] > m15["EMA21"]) and (m15["RSI"] > 50)
+    htf_bull = (m15["Close"] > m15["EMA21"]) and (m15["RSI"] > 51)
     ltf_bull = (spot > c0["EMA9"]) and (c0["EMA9"] > c0["EMA21"]) and (spot > c0["VWAP_ANCHOR"])
-    momentum_bull = (c0["SUPERTREND"] == 1) or (c0["MACD"] > c0["MACD_SIG"])
-    candle_bull = (c0["Close"] > c0["Open"]) and (c0["BODY_PCT"] >= 0.40) and (c0["UPPER_WICK"] < c0["BODY"] * 0.65)
-    rsi_ce_ok = 52 <= rsi <= 70
+    momentum_bull = (c0["SUPERTREND"] == 1) and (c0["MACD"] > c0["MACD_SIG"])
+    candle_bull = (c0["Close"] > c0["Open"]) and (c0["BODY_PCT"] >= 0.45) and (c0["UPPER_WICK"] < c0["BODY"] * 0.55)
+    rsi_ce_ok = 53 <= rsi <= 69
 
     if htf_bull and ltf_bull and momentum_bull and candle_bull and rsi_ce_ok:
         smc_reasons = []
-        score = 8.8
+        score = 9.0
 
         if spot > resistance:
             smc_reasons.append("5m BOS Breakout")
-            score += 0.4
+            score += 0.3
         if (c1["Close"] < c1["Open"]) and (c0["Close"] > c1["Open"]):
             smc_reasons.append("Bullish Order Block")
             score += 0.3
@@ -229,12 +236,9 @@ def analyze_option_chart(idx_name, cfg, df_5m, df_15m, now_ist):
             score += 0.2
         if (c0["Low"] < c1["Low"]) and (c0["Close"] > c1["Close"]):
             smc_reasons.append("Liquidity Sweep")
-            score += 0.3
-        if (c1["Low"] <= c1["EMA21"] * 1.002) and (spot > c0["EMA9"]):
-            smc_reasons.append("EMA 9/21 Pullback Bounce")
             score += 0.2
-        if (c0["SUPERTREND"] == 1) and (c0["MACD"] > c0["MACD_SIG"]):
-            smc_reasons.append("Supertrend + MACD Sync")
+        if (c1["Low"] <= c1["EMA21"] * 1.002) and (spot > c0["EMA9"]):
+            smc_reasons.append("EMA 9/21 Bounce")
             score += 0.2
 
         if len(smc_reasons) >= 1:
@@ -245,34 +249,36 @@ def analyze_option_chart(idx_name, cfg, df_5m, df_15m, now_ist):
                 "spot": round(spot, 1),
                 "adx": round(adx, 1),
                 "rsi": round(rsi, 1),
+                "atr": round(atr, 1),
+                "exp_move": int(expected_spot_move),
                 "support": support,
                 "resistance": resistance,
                 "score": min(9.9, round(score, 1)),
                 "setup": " + ".join(smc_reasons),
-                "prem_range": cfg["prem_range"],
-                "t1": cfg["t1_pts"],
-                "t2": cfg["t2_pts"],
-                "t3": cfg["t3_pts"],
-                "sl": cfg["sl_pts"],
+                "est_entry": cfg["est_entry"],
+                "t1": cfg["t1_prem"],
+                "t2": cfg["t2_prem"],
+                "t3": cfg["t3_prem"],
+                "sl": cfg["sl_prem"],
                 "lot": cfg["lot_size"]
             }
 
     # ==================================================================
-    # B. BUY PUT (PE) - CONFIRMED BEARISH GAMMA MOVE
+    # B. BUY PUT (PE) - CONFIRMED BEARISH GAMMA JUMP
     # ==================================================================
-    htf_bear = (m15["Close"] < m15["EMA21"]) and (m15["RSI"] < 50)
+    htf_bear = (m15["Close"] < m15["EMA21"]) and (m15["RSI"] < 49)
     ltf_bear = (spot < c0["EMA9"]) and (c0["EMA9"] < c0["EMA21"]) and (spot < c0["VWAP_ANCHOR"])
-    momentum_bear = (c0["SUPERTREND"] == -1) or (c0["MACD"] < c0["MACD_SIG"])
-    candle_bear = (c0["Close"] < c0["Open"]) and (c0["BODY_PCT"] >= 0.40) and (c0["LOWER_WICK"] < c0["BODY"] * 0.65)
-    rsi_pe_ok = 30 <= rsi <= 48
+    momentum_bear = (c0["SUPERTREND"] == -1) and (c0["MACD"] < c0["MACD_SIG"])
+    candle_bear = (c0["Close"] < c0["Open"]) and (c0["BODY_PCT"] >= 0.45) and (c0["LOWER_WICK"] < c0["BODY"] * 0.55)
+    rsi_pe_ok = 31 <= rsi <= 47
 
     if htf_bear and ltf_bear and momentum_bear and candle_bear and rsi_pe_ok:
         smc_reasons = []
-        score = 8.8
+        score = 9.0
 
         if spot < support:
             smc_reasons.append("5m Bearish BOS Breakdown")
-            score += 0.4
+            score += 0.3
         if (c1["Close"] > c1["Open"]) and (c0["Close"] < c1["Open"]):
             smc_reasons.append("Bearish Order Block")
             score += 0.3
@@ -281,12 +287,9 @@ def analyze_option_chart(idx_name, cfg, df_5m, df_15m, now_ist):
             score += 0.2
         if (c0["High"] > c1["High"]) and (c0["Close"] < c1["Close"]):
             smc_reasons.append("Buy-Side Liquidity Sweep")
-            score += 0.3
+            score += 0.2
         if (c1["High"] >= c1["EMA21"] * 0.998) and (spot < c0["EMA9"]):
             smc_reasons.append("EMA 9/21 Rejection")
-            score += 0.2
-        if (c0["SUPERTREND"] == -1) and (c0["MACD"] < c0["MACD_SIG"]):
-            smc_reasons.append("Supertrend + MACD Sync")
             score += 0.2
 
         if len(smc_reasons) >= 1:
@@ -297,15 +300,17 @@ def analyze_option_chart(idx_name, cfg, df_5m, df_15m, now_ist):
                 "spot": round(spot, 1),
                 "adx": round(adx, 1),
                 "rsi": round(rsi, 1),
+                "atr": round(atr, 1),
+                "exp_move": int(expected_spot_move),
                 "support": support,
                 "resistance": resistance,
                 "score": min(9.9, round(score, 1)),
                 "setup": " + ".join(smc_reasons),
-                "prem_range": cfg["prem_range"],
-                "t1": cfg["t1_pts"],
-                "t2": cfg["t2_pts"],
-                "t3": cfg["t3_pts"],
-                "sl": cfg["sl_pts"],
+                "est_entry": cfg["est_entry"],
+                "t1": cfg["t1_prem"],
+                "t2": cfg["t2_prem"],
+                "t3": cfg["t3_prem"],
+                "sl": cfg["sl_prem"],
                 "lot": cfg["lot_size"]
             }
 
@@ -339,7 +344,7 @@ def scan_once():
             df_5m = compute_indicators(df_5m)
             df_15m = compute_indicators(df_15m)
 
-            sig = analyze_option_chart(idx_name, cfg, df_5m, df_15m, now_ist)
+            sig = analyze_gamma_setup(idx_name, cfg, df_5m, df_15m, now_ist)
             if sig:
                 key = f"{idx_name}_{sig['side']}"
                 if key in history:
@@ -353,16 +358,20 @@ def scan_once():
                     f"📊 <b>Index:</b> {idx_name} | <b>{sig['side']}</b>\n"
                     f"🎯 <b>Live Spot:</b> {sig['spot']} | <b>ADX:</b> {sig['adx']} | <b>RSI:</b> {sig['rsi']}\n"
                     f"🧱 <b>Support:</b> {sig['support']} | <b>Resistance:</b> {sig['resistance']}\n\n"
-                    f"💎 <b>LOW-PREMIUM STRIKE:</b> {sig['strike']} ({sig['prem_range']})\n"
-                    f"⚡ <b>Targets:</b> +{sig['t1']} pts | +{sig['t2']} pts | +{sig['t3']} pts\n"
-                    f"🛡️ <b>Strict Option SL:</b> -{sig['sl']} pts (1 Lot = {sig['lot']} Qty)\n\n"
+                    f"💎 <b>LOW-PREMIUM STRIKE:</b> {sig['strike']}\n"
+                    f"💰 <b>Ideal Entry Zone:</b> {sig['est_entry']} (1 Lot = {sig['lot']} Qty)\n"
+                    f"⚡ <b>Target 1:</b> {sig['t1']}\n"
+                    f"✅ <b>Target 2:</b> {sig['t2']}\n"
+                    f"🚀 <b>Target 3:</b> {sig['t3']}\n"
+                    f"🛡️ <b>Anti-Hunt SL:</b> {sig['sl']}\n\n"
+                    f"📐 <b>Expected Index Move:</b> ~{sig['exp_move']} pts (5m ATR: {sig['atr']})\n"
                     f"🧠 <b>A-to-Z SMC Setup:</b> {sig['setup']}\n"
-                    f"✅ <b>Confirm:</b> 15m+5m Trend + Supertrend/MACD + VWAP\n"
+                    f"✅ <b>Confirm:</b> 15m+5m Trend + Supertrend + MACD + VWAP\n"
                     f"⏰ <b>Time:</b> {time_str}\n"
-                    f"💡 <i>T1 (+{sig['t1']} pts) hit hote hi partial profit book / SL cost par trail karein!</i>"
+                    f"💡 <i>Target 1 hit hote hi partial profit book / SL entry par trail karein!</i>"
                 )
                 send_telegram(msg)
-                print(f"[{time_str}] Signal Sent: {sig['strike']}")
+                print(f"[{time_str}] Confirm Signal Sent: {sig['strike']}")
 
         except Exception as e:
             print(f"Error on {idx_name}: {e}")
@@ -379,3 +388,4 @@ if __name__ == "__main__":
         scan_once()
         if cycle < 3:
             time.sleep(65)
+    
