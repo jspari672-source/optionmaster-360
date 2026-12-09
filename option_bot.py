@@ -16,7 +16,6 @@ CHAT_ID = (os.getenv("TELEGRAM_CHAT_ID") or os.getenv("CHAT_ID") or "8614440597"
 MIN_OTM_PREMIUM = 5.0
 MAX_OTM_PREMIUM = 12.5
 IDEAL_OTM_PREMIUM = 6.5
-MIN_OI = 50000
 MIN_PRO_SCORE = 8.4
 RISK_FREE = 0.07
 
@@ -240,7 +239,6 @@ def next_tuesday_expiry(abhi):
 
 
 def fetch_nse_option_chain(nifty_ltp, opt_type):
-    """Direct NSE public option chain se live LTP aur OI lata hai (bina kisi broker login ke)."""
     atm_strike = round(nifty_ltp / 50) * 50
     itm_strike = (atm_strike - 100) if opt_type == "CE" else (atm_strike + 100)
 
@@ -298,7 +296,6 @@ def fetch_nse_option_chain(nifty_ltp, opt_type):
 
     pcr = round(pe_oi_sum / ce_oi_sum, 2) if ce_oi_sum > 0 else 1.0
 
-    # Agar NSE rate limit kare toh Black-Scholes fair estimate fallback
     exp_dt, exp_fallback = next_tuesday_expiry(now_ist())
     if not nearest_exp:
         nearest_exp = exp_fallback
@@ -578,7 +575,7 @@ def run_bot():
         logging.info("Market closed (09:15 AM - 03:30 PM Mon-Fri).")
         return
 
-    logging.info("Pro A-to-Z NIFTY Sniper Online (No Broker Login Mode)...")
+    logging.info("OptionMaster 360 Pro A-to-Z NIFTY Sniper Online...")
 
     start_ts = time.time()
     last_signal_key = None
