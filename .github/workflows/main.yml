@@ -1,4 +1,4 @@
-name: Run Nifty Algo Bot
+name: OptionMaster 360 Live Market Scanner
 
 on:
   schedule:
@@ -6,11 +6,11 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: nifty-smc-algo-live
+  group: optionmaster-360-live
   cancel-in-progress: false
 
 jobs:
-  run-bot:
+  scan-options:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -20,10 +20,10 @@ jobs:
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.10'
+          python-version: '3.11'
 
       - name: Install Libraries
-        run: pip install yfinance requests pandas numpy
+        run: pip install pandas yfinance requests numpy
 
-      - name: Run Nifty Algo
-        run: python nifty_algo.py
+      - name: Run Live Option Chart Scanner
+        run: python option_bot.py
