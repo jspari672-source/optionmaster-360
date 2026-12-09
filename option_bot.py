@@ -1,391 +1,664 @@
 import os
-import json
 import time
-import requests
+import math
+import logging
+from datetime import datetime, timezone, timedelta
 import numpy as np
 import pandas as pd
-import yfinance as yf
-from datetime import datetime
-import pytz
+import requests
+import pyotp
+from SmartApi import SmartConnect
 
-# ==============================================================================
-# OPTIONMASTER 360 — ₹6-₹10 GAMMA SNIPER (CONFIRM TARGET FEASIBILITY ENGINE)
-# Indices: NIFTY, BANKNIFTY, SENSEX | ATR-Verified Move + SMC + ADX Momentum
-# ==============================================================================
+API_KEY = (os.getenv("ANGEL_API_KEY") or "PWteqQyK").strip()
+CLIENT_ID = (os.getenv("ANGEL_CLIENT_ID") or "J53344693").strip()
+PASSWORD = (os.getenv("ANGEL_PASSWORD") or "1992").strip()
+TOTP_SECRET = (os.getenv("ANGEL_TOTP_SECRET") or "ZU4PXBTL546UV3AKOJSOK2PPTY").strip()
 
-TELEGRAM_BOT_TOKEN = "9107159543:AAF5grjOlD0Jp7F_T9Vo05R2Ji7Jt75BXas"
-TELEGRAM_CHAT_ID = "8614440597"
+BOT_TOKEN = (os.getenv("TELEGRAM_TOKEN") or "9107159543:AAF5grjOlD0Jp7F_T9Vo05R2Ji7Jt75BXas").strip()
+CHAT_ID = (os.getenv("TELEGRAM_CHAT_ID") or os.getenv("CHAT_ID") or "8614440597").strip()
 
-IST = pytz.timezone("Asia/Kolkata")
-HISTORY_FILE = "sent_option_signals.json"
+# Low-Premium OTM Range (Rs 5 se Rs 12.5, ideal Rs 6)
+MIN_OTM_PREMIUM = 5.0
+MAX_OTM_PREMIUM = 12.5
+IDEAL_OTM_PREMIUM = 6.5
+RISK_FREE = 0.07
 
-INDICES = {
-    "NIFTY": {
-        "ticker": "^NSEI",
-        "step": 50,
-        "otm_steps": 3,         # 150 pts OTM -> Ideal Rs 6 - Rs 10 Low-Premium Zone
-        "lot_size": 75,
-        "min_atr": 11.0,        # Index must have >=11 pts 5m ATR to push Rs 6 option to Rs 10-15+
-        "est_entry": "₹6 - ₹10",
-        "t1_prem": "₹10 (+4 pts)",
-        "t2_prem": "₹13 (+7 pts)",
-        "t3_prem": "₹16+ (+10 pts)",
-        "sl_prem": "-2.5 pts (₹4.5 - ₹7.5)"
-    },
-    "BANKNIFTY": {
-        "ticker": "^NSEBANK",
-        "step": 100,
-        "otm_steps": 3,         # 300 pts OTM -> Low-Premium Gamma Zone
-        "lot_size": 30,
-        "min_atr": 26.0,        # Needs >=26 pts 5m ATR for guaranteed option jump
-        "est_entry": "₹8 - ₹14",
-        "t1_prem": "₹14 (+5 pts)",
-        "t2_prem": "₹19 (+10 pts)",
-        "t3_prem": "₹25+ (+16 pts)",
-        "sl_prem": "-3.5 pts"
-    },
-    "SENSEX": {
-        "ticker": "^BSESN",
-        "step": 100,
-        "otm_steps": 3,         # 300 pts OTM -> Low-Premium Gamma Zone
-        "lot_size": 20,
-        "min_atr": 32.0,        # Needs >=32 pts 5m ATR for guaranteed option jump
-        "est_entry": "₹7 - ₹12",
-        "t1_prem": "₹12 (+4.5 pts)",
-        "t2_prem": "₹16 (+8.5 pts)",
-        "t3_prem": "₹22+ (+14 pts)",
-        "sl_prem": "-3.0 pts"
-    }
-}
+IST = timezone(timedelta(hours=5, minutes=30))
+SCAN_INTERVAL_SEC = 25
+MAX_SESSION_SEC = 285
 
-# ==============================================================================
-# 1. MEMORY & TELEGRAM ENGINE
-# ==============================================================================
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s"
+)
 
-def load_history():
-    if os.path.exists(HISTORY_FILE):
-        try:
-            with open(HISTORY_FILE, "r") as f:
-                return json.load(f)
-        except Exception:
-            return {}
-    return {}
 
-def save_history(history):
-    now_ts = time.time()
-    # 30-minute cooldown per index+side
-    cleaned = {k: v for k, v in history.items() if now_ts - v < 1800}
-    with open(HISTORY_FILE, "w") as f:
-        json.dump(cleaned, f, indent=2)
+def now_ist():
+    return datetime.now(IST)
+
+
+def is_market_hours(abhi):
+    if abhi.weekday() >= 5:
+        return False
+    mins = abhi.hour * 60 + abhi.minute
+    return (9 * 60 + 15) <= mins <= (15 * 60 + 30)
+
 
 def send_telegram(message):
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    payload = {
-        "chat_id": TELEGRAM_CHAT_ID,
-        "text": message,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": True
-    }
+    print(message)
+    if not BOT_TOKEN or not CHAT_ID:
+        return
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     try:
-        resp = requests.post(url, json=payload, timeout=15)
-        print("Telegram Status:", resp.status_code)
+        r = requests.post(
+            url,
+            json={"chat_id": CHAT_ID, "text": message, "parse_mode": "HTML"},
+            timeout=10
+        )
+        logging.info("Telegram Sent Status: %s", r.status_code)
     except Exception as e:
-        print(f"Telegram Error: {e}")
+        logging.error("Telegram Error: %s", e)
 
-# ==============================================================================
-# 2. EXACT WILDER INDICATORS + SUPERTREND + VWAP ANCHOR
-# ==============================================================================
 
-def compute_indicators(df):
-    df = df.copy()
-    close = df["Close"]
-    high = df["High"]
-    low = df["Low"]
-    open_p = df["Open"]
+def login_angel_one():
+    if not PASSWORD:
+        raise RuntimeError("ANGEL_PASSWORD secret missing!")
+    smart_api = SmartConnect(api_key=API_KEY)
+    totp = pyotp.TOTP(TOTP_SECRET).now()
+    data = smart_api.generateSession(CLIENT_ID, PASSWORD, totp)
+    if not data.get("status"):
+        raise RuntimeError(f"Angel One Login Failed: {data.get('message')}")
+    logging.info("Angel One Login Successful!")
+    return smart_api
 
-    # Institutional EMAs
-    df["EMA9"] = close.ewm(span=9, adjust=False).mean()
-    df["EMA21"] = close.ewm(span=21, adjust=False).mean()
-    df["EMA50"] = close.ewm(span=50, adjust=False).mean()
 
-    # Exact Wilder's RSI (14)
-    delta = close.diff()
-    gain = delta.where(delta > 0, 0.0)
-    loss = -delta.where(delta < 0, 0.0)
-    avg_gain = gain.ewm(alpha=1/14, min_periods=14, adjust=False).mean()
-    avg_loss = loss.ewm(alpha=1/14, min_periods=14, adjust=False).mean()
-    rs = avg_gain / (avg_loss + 1e-9)
-    df["RSI"] = 100 - (100 / (1 + rs))
+def load_nifty_options_master():
+    logging.info("Angel One Nifty Option Scrip Master load ho raha hai...")
+    url = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
+    instruments = requests.get(url, timeout=25).json()
+    df_inst = pd.DataFrame(instruments)
+    nifty_opts = df_inst[
+        (df_inst["name"] == "NIFTY") & (df_inst["instrumenttype"] == "OPTIDX")
+    ].copy()
+    nifty_opts["expiry_dt"] = pd.to_datetime(
+        nifty_opts["expiry"], format="%d%b%Y", errors="coerce"
+    )
+    today_norm = pd.Timestamp.now(tz="Asia/Kolkata").tz_localize(None).normalize()
+    nearest_expiry = nifty_opts[nifty_opts["expiry_dt"] >= today_norm]["expiry_dt"].min()
+    current_opts = nifty_opts[nifty_opts["expiry_dt"] == nearest_expiry].copy()
+    current_opts["strike_num"] = current_opts["strike"].astype(float) / 100.0
+    expiry_dt = nearest_expiry.to_pydatetime().replace(hour=15, minute=30, tzinfo=IST)
+    logging.info("Nearest Expiry Loaded: %s", nearest_expiry.strftime("%d-%b-%Y"))
+    return current_opts, nearest_expiry.strftime("%d-%b-%Y"), expiry_dt
 
-    # Exact Wilder's ATR (14)
-    tr1 = high - low
-    tr2 = (high - close.shift()).abs()
-    tr3 = (low - close.shift()).abs()
-    tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-    df["ATR"] = tr.ewm(alpha=1/14, min_periods=14, adjust=False).mean()
 
-    # Exact Wilder's ADX (14)
-    up_move = high.diff()
-    down_move = -low.diff()
-    plus_dm = pd.Series(np.where((up_move > down_move) & (up_move > 0), up_move, 0.0), index=df.index)
-    minus_dm = pd.Series(np.where((down_move > up_move) & (down_move > 0), down_move, 0.0), index=df.index)
-    atr_w = df["ATR"] + 1e-9
-    plus_di = 100 * (plus_dm.ewm(alpha=1/14, min_periods=14, adjust=False).mean() / atr_w)
-    minus_di = 100 * (minus_dm.ewm(alpha=1/14, min_periods=14, adjust=False).mean() / atr_w)
-    dx = 100 * ((plus_di - minus_di).abs() / (plus_di + minus_di + 1e-9))
-    df["ADX"] = dx.ewm(alpha=1/14, min_periods=14, adjust=False).mean()
+def compute_supertrend(df, period=10, multiplier=3.0):
+    hl2 = (df["high"] + df["low"]) / 2.0
+    atr = df["atr"]
+    upper_basic = hl2 + (multiplier * atr)
+    lower_basic = hl2 - (multiplier * atr)
 
-    # MACD (12, 26, 9)
-    ema12 = close.ewm(span=12, adjust=False).mean()
-    ema26 = close.ewm(span=26, adjust=False).mean()
-    df["MACD"] = ema12 - ema26
-    df["MACD_SIG"] = df["MACD"].ewm(span=9, adjust=False).mean()
+    upper_band = upper_basic.copy()
+    lower_band = lower_basic.copy()
+    st_dir = pd.Series(1, index=df.index)
 
-    # Supertrend (10, 3)
-    hl2 = (high + low) / 2.0
-    atr10 = tr.ewm(alpha=1/10, min_periods=10, adjust=False).mean()
-    upper_band = hl2 + (3.0 * atr10)
-    lower_band = hl2 - (3.0 * atr10)
-    st_dir = [1] * len(df)
     for i in range(1, len(df)):
-        if close.iloc[i] > upper_band.iloc[i - 1]:
-            st_dir[i] = 1
-        elif close.iloc[i] < lower_band.iloc[i - 1]:
-            st_dir[i] = -1
+        if upper_basic.iloc[i] < upper_band.iloc[i - 1] or df["close"].iloc[i - 1] > upper_band.iloc[i - 1]:
+            upper_band.iloc[i] = upper_basic.iloc[i]
         else:
-            st_dir[i] = st_dir[i - 1]
-    df["SUPERTREND"] = st_dir
+            upper_band.iloc[i] = upper_band.iloc[i - 1]
 
-    # Intraday Typical Price Anchor (VWAP Proxy)
-    typical = (high + low + close) / 3.0
-    df["VWAP_ANCHOR"] = typical.rolling(20).mean()
+        if lower_basic.iloc[i] > lower_band.iloc[i - 1] or df["close"].iloc[i - 1] < lower_band.iloc[i - 1]:
+            lower_band.iloc[i] = lower_basic.iloc[i]
+        else:
+            lower_band.iloc[i] = lower_band.iloc[i - 1]
 
-    # Candle Anatomy & Swing Structure
-    df["BODY"] = (close - open_p).abs()
-    df["RANGE"] = (high - low) + 1e-9
-    df["BODY_PCT"] = df["BODY"] / df["RANGE"]
-    df["UPPER_WICK"] = high - np.maximum(open_p, close)
-    df["LOWER_WICK"] = np.minimum(open_p, close) - low
-    df["SWING_HIGH_10"] = high.shift(1).rolling(10).max()
-    df["SWING_LOW_10"] = low.shift(1).rolling(10).min()
+        if st_dir.iloc[i - 1] == 1:
+            st_dir.iloc[i] = -1 if df["close"].iloc[i] < lower_band.iloc[i] else 1
+        else:
+            st_dir.iloc[i] = 1 if df["close"].iloc[i] > upper_band.iloc[i] else -1
 
+    df["supertrend_dir"] = st_dir
     return df
 
-# ==============================================================================
-# 3. CONFIRM TARGET FEASIBILITY + SMC GAMMA ENGINE (15m + 5m)
-# ==============================================================================
 
-def analyze_gamma_setup(idx_name, cfg, df_5m, df_15m, now_ist):
-    if len(df_5m) < 55 or len(df_15m) < 35:
+def add_indicators(df):
+    c = df["close"]
+    df["ema9"] = c.ewm(span=9, adjust=False).mean()
+    df["ema15"] = c.ewm(span=15, adjust=False).mean()
+    df["ema50"] = c.ewm(span=50, adjust=False).mean()
+
+    df["res_channel"] = df["high"].rolling(10).max().shift(1)
+    df["sup_channel"] = df["low"].rolling(10).min().shift(1)
+    df["liq_high"] = df["high"].rolling(20).max().shift(1)
+    df["liq_low"] = df["low"].rolling(20).min().shift(1)
+
+    ema12 = c.ewm(span=12, adjust=False).mean()
+    ema26 = c.ewm(span=26, adjust=False).mean()
+    df["macd"] = ema12 - ema26
+    df["macd_sig"] = df["macd"].ewm(span=9, adjust=False).mean()
+
+    delta = c.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
+    rs = gain / loss.replace(0, np.nan)
+    df["rsi"] = 100 - (100 / (1 + rs))
+
+    prev_c = c.shift(1)
+    tr = pd.concat([
+        df["high"] - df["low"],
+        (df["high"] - prev_c).abs(),
+        (df["low"] - prev_c).abs()
+    ], axis=1).max(axis=1)
+    df["atr"] = tr.ewm(alpha=1 / 14, adjust=False).mean()
+
+    df = compute_supertrend(df, period=10, multiplier=3.0)
+
+    up = df["high"].diff()
+    dn = -df["low"].diff()
+    pdm = pd.Series(np.where((up > dn) & (up > 0), up, 0.0), index=df.index)
+    mdm = pd.Series(np.where((dn > up) & (dn > 0), dn, 0.0), index=df.index)
+    pdi = 100 * pdm.ewm(alpha=1 / 14, adjust=False).mean() / df["atr"].replace(0, np.nan)
+    mdi = 100 * mdm.ewm(alpha=1 / 14, adjust=False).mean() / df["atr"].replace(0, np.nan)
+    dx = 100 * (pdi - mdi).abs() / (pdi + mdi).replace(0, np.nan)
+    df["adx"] = dx.ewm(alpha=1 / 14, adjust=False).mean()
+    return df
+
+
+def ema_9_15_crossed(df, direction="LONG", lookback=4):
+    for i in range(1, lookback + 1):
+        cur = df.iloc[-i]
+        prev = df.iloc[-i - 1]
+        if direction == "LONG":
+            if prev["ema9"] <= prev["ema15"] and cur["ema9"] > cur["ema15"]:
+                return True
+        else:
+            if prev["ema9"] >= prev["ema15"] and cur["ema9"] < cur["ema15"]:
+                return True
+    return False
+
+
+def detect_liquidity_sweep(df):
+    c1 = df.iloc[-1]
+    c2 = df.iloc[-2]
+    sup = c1["sup_channel"]
+    res = c1["res_channel"]
+
+    bull_sweep = (
+        ((c1["low"] < sup and c1["close"] > sup) or (c2["low"] < sup and c2["close"] > sup))
+        and c1["close"] > c1["open"]
+    )
+    bear_sweep = (
+        ((c1["high"] > res and c1["close"] < res) or (c2["high"] > res and c2["close"] < res))
+        and c1["close"] < c1["open"]
+    )
+    return bull_sweep, bear_sweep
+
+
+def detect_engulfing(df):
+    c = df.iloc[-1]
+    p = df.iloc[-2]
+    p_body = abs(p["close"] - p["open"])
+    c_body = abs(c["close"] - c["open"])
+    if p_body <= 0:
+        return False, False
+
+    bull_engulf = (
+        p["close"] < p["open"]
+        and c["close"] > c["open"]
+        and c["open"] <= p["close"]
+        and c["close"] >= p["open"]
+        and c_body >= (1.1 * p_body)
+    )
+    bear_engulf = (
+        p["close"] > p["open"]
+        and c["close"] < c["open"]
+        and c["open"] >= p["close"]
+        and c["close"] <= p["open"]
+        and c_body >= (1.1 * p_body)
+    )
+    return bull_engulf, bear_engulf
+
+
+def detect_fvg_retest(df):
+    c = df.iloc[-1]
+    bull_fvg = False
+    bear_fvg = False
+
+    for idx in range(len(df) - 7, len(df) - 2):
+        if idx < 2:
+            continue
+        c1_fvg = df.iloc[idx - 2]
+        c3_fvg = df.iloc[idx]
+
+        if c3_fvg["low"] > c1_fvg["high"]:
+            gap_low = c1_fvg["high"]
+            gap_high = c3_fvg["low"]
+            if c["low"] <= gap_high and c["close"] > gap_low and c["close"] > c["open"]:
+                bull_fvg = True
+
+        if c3_fvg["high"] < c1_fvg["low"]:
+            gap_high = c1_fvg["low"]
+            gap_low = c3_fvg["high"]
+            if c["high"] >= gap_low and c["close"] < gap_high and c["close"] < c["open"]:
+                bear_fvg = True
+
+    return bull_fvg, bear_fvg
+
+
+def detect_fibo_golden_pocket(df):
+    recent = df.iloc[-25:-1]
+    c = df.iloc[-1]
+    swing_high = recent["high"].max()
+    swing_low = recent["low"].min()
+    swing_range = swing_high - swing_low
+    if swing_range <= 0:
+        return False, False
+
+    fib_long_top = swing_high - (0.382 * swing_range)
+    fib_long_bot = swing_high - (0.650 * swing_range)
+    bull_fibo = (
+        c["ema9"] > c["ema15"]
+        and fib_long_bot <= c["low"] <= fib_long_top
+        and c["close"] > c["open"]
+        and c["close"] >= c["ema15"]
+    )
+
+    fib_short_bot = swing_low + (0.382 * swing_range)
+    fib_short_top = swing_low + (0.650 * swing_range)
+    bear_fibo = (
+        c["ema9"] < c["ema15"]
+        and fib_short_bot <= c["high"] <= fib_short_top
+        and c["close"] < c["open"]
+        and c["close"] <= c["ema15"]
+    )
+    return bull_fibo, bear_fibo
+
+
+def fetch_all_3_low_strikes(smart_api, current_opts, nifty_ltp, opt_type):
+    """
+    Teeno (OTM Rs 5-12 + Lowest ATM + Lowest ITM) ek hi bulk scan mein nikalta hai:
+    1. OTM: Rs 5.0 se Rs 12.5 ke beech (sabse sasta / Rs 6 ke kareeb)
+    2. ATM: Exact spot strike (sabse kam premium ATM)
+    3. ITM: Sirf 50 pts ITM (sabse kam premium ITM)
+    """
+    atm_strike = round(nifty_ltp / 50) * 50
+    itm_strike = (atm_strike - 50) if opt_type == "CE" else (atm_strike + 50)
+
+    sub = current_opts[current_opts["symbol"].str.endswith(opt_type)].copy()
+    if sub.empty:
         return None
 
-    mins = now_ist.hour * 60 + now_ist.minute
-    # Active market hours: 9:18 AM to 3:15 PM IST
-    if not ((9 * 60 + 18) <= mins <= (15 * 60 + 15)):
+    # ITM se lekar 2500 pts OTM tak saare strikes ek saath fetch karein
+    if opt_type == "CE":
+        candidates = sub[
+            (sub["strike_num"] >= itm_strike) & (sub["strike_num"] <= atm_strike + 2500)
+        ]
+    else:
+        candidates = sub[
+            (sub["strike_num"] <= itm_strike) & (sub["strike_num"] >= atm_strike - 2500)
+        ]
+
+    tokens = candidates["token"].tolist()
+    info = {
+        str(r["token"]): {"symbol": r["symbol"], "strike": int(r["strike_num"]), "token": str(r["token"])}
+        for _, r in candidates.iterrows()
+    }
+
+    quotes_by_strike = {}
+    otm_matches = []
+
+    for i in range(0, len(tokens), 50):
+        chunk = tokens[i:i + 50]
+        try:
+            time.sleep(0.45)
+            res = smart_api.getMarketData("FULL", {"NFO": chunk})
+            for q in (res.get("data") or {}).get("fetched", []):
+                tok = str(q.get("symbolToken"))
+                ltp = float(q.get("ltp") or 0)
+                oi = int(q.get("opnInterest") or 0)
+                if tok in info and ltp > 0:
+                    item = {**info[tok], "ltp": round(ltp, 2), "oi": oi}
+                    quotes_by_strike[item["strike"]] = item
+
+                    is_otm = (item["strike"] > atm_strike) if opt_type == "CE" else (item["strike"] < atm_strike)
+                    if is_otm and MIN_OTM_PREMIUM <= ltp <= MAX_OTM_PREMIUM and oi >= 50000:
+                        item["diff"] = abs(ltp - IDEAL_OTM_PREMIUM)
+                        otm_matches.append(item)
+        except Exception as e:
+            logging.warning("Bulk chain error: %s", e)
+
+    otm_q = None
+    if otm_matches:
+        otm_matches.sort(key=lambda x: (round(x["diff"], 1), -x["oi"]))
+        otm_q = otm_matches[0]
+
+    atm_q = quotes_by_strike.get(atm_strike)
+    itm_q = quotes_by_strike.get(itm_strike)
+
+    if not (otm_q or atm_q or itm_q):
         return None
 
-    c0 = df_5m.iloc[-1]
-    c1 = df_5m.iloc[-2]
-    c2 = df_5m.iloc[-3]
-    m15 = df_15m.iloc[-1]
+    return {"OTM": otm_q, "ATM": atm_q, "ITM": itm_q}
 
-    spot = float(c0["Close"])
-    adx = float(c0["ADX"])
-    rsi = float(c0["RSI"])
-    atr = float(c0["ATR"])
 
-    # GATE 1: STRICT MOMENTUM & ATR FEASIBILITY CHECK
-    # Bot verifies index has enough speed (ATR + ADX) to push a Rs 6-10 option to Rs 10-15+
-    if adx < 19.0 or atr < cfg["min_atr"]:
+# ------------------------- BLACK-SCHOLES POINT PROJECTION -------------------------
+def _ncdf(x):
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def bs_price(S, K, T, sigma, opt):
+    if T <= 0 or sigma <= 0:
+        return max(0.0, (S - K) if opt == "CE" else (K - S))
+    d1 = (math.log(S / K) + (RISK_FREE + 0.5 * sigma ** 2) * T) / (sigma * math.sqrt(T))
+    d2 = d1 - sigma * math.sqrt(T)
+    if opt == "CE":
+        return S * _ncdf(d1) - K * math.exp(-RISK_FREE * T) * _ncdf(d2)
+    return K * math.exp(-RISK_FREE * T) * _ncdf(-d2) - S * _ncdf(-d1)
+
+
+def implied_vol(price, S, K, T, opt):
+    lo, hi = 0.03, 3.5
+    if bs_price(S, K, T, hi, opt) < price or bs_price(S, K, T, lo, opt) > price:
+        return 0.25
+    for _ in range(50):
+        mid = (lo + hi) / 2.0
+        if bs_price(S, K, T, mid, opt) < price:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2.0
+
+
+def project_strike_points(quote, spot, atr, is_long, opt_type, expiry_dt, min_pts=(3.0, 6.5, 11.0)):
+    """Har strike (OTM, ATM, ITM) ke liye exact projected points aur SL nikalta hai."""
+    if not quote:
         return None
+    entry = quote["ltp"]
+    K = float(quote["strike"])
+    d = 1 if is_long else -1
+    T_now = max((expiry_dt - now_ist()).total_seconds(), 300) / (365.0 * 24 * 3600)
+    iv = implied_vol(entry, spot, K, T_now, opt_type)
 
-    # Expected 15-20 min Index Expansion Move based on ATR
-    expected_spot_move = round(atr * 2.4, 0)
+    move1 = max(atr * 1.8, 25.0)
+    move2 = max(atr * 3.0, 45.0)
+    move3 = max(atr * 4.5, 70.0)
 
-    # GATE 2: ANTI-FOMO EXHAUSTION GUARD (No chasing already-extended spikes)
-    recent_move = abs(spot - float(df_5m["Close"].iloc[-4]))
-    if recent_move > (3.0 * atr):
-        return None
+    t1_raw = bs_price(spot + d * move1, K, max(T_now - 15 * 60 / (365 * 24 * 3600), 1e-5), iv, opt_type)
+    t2_raw = bs_price(spot + d * move2, K, max(T_now - 25 * 60 / (365 * 24 * 3600), 1e-5), iv, opt_type)
+    t3_raw = bs_price(spot + d * move3, K, max(T_now - 40 * 60 / (365 * 24 * 3600), 1e-5), iv, opt_type)
 
-    step = cfg["step"]
-    atm = round(spot / step) * step
-    support = round(float(c0["SWING_LOW_10"]), 1)
-    resistance = round(float(c0["SWING_HIGH_10"]), 1)
+    p1 = max(round(t1_raw - entry, 1), min_pts[0])
+    p2 = max(round(t2_raw - entry, 1), min_pts[1])
+    p3 = max(round(t3_raw - entry, 1), min_pts[2])
 
-    # ==================================================================
-    # A. BUY CALL (CE) - CONFIRMED BULLISH GAMMA JUMP
-    # ==================================================================
-    htf_bull = (m15["Close"] > m15["EMA21"]) and (m15["RSI"] > 51)
-    ltf_bull = (spot > c0["EMA9"]) and (c0["EMA9"] > c0["EMA21"]) and (spot > c0["VWAP_ANCHOR"])
-    momentum_bull = (c0["SUPERTREND"] == 1) and (c0["MACD"] > c0["MACD_SIG"])
-    candle_bull = (c0["Close"] > c0["Open"]) and (c0["BODY_PCT"] >= 0.45) and (c0["UPPER_WICK"] < c0["BODY"] * 0.55)
-    rsi_ce_ok = 53 <= rsi <= 69
+    sl_pts = max(round(entry * 0.30, 1), 2.0) if entry <= 25 else max(round(entry * 0.12, 1), 8.0)
+    sl_price = max(round(entry - sl_pts, 1), 1.0)
 
-    if htf_bull and ltf_bull and momentum_bull and candle_bull and rsi_ce_ok:
-        smc_reasons = []
-        score = 9.0
+    return {
+        "symbol": quote["symbol"],
+        "entry": entry,
+        "sl": sl_price,
+        "sl_pts": sl_pts,
+        "t1": round(entry + p1, 1),
+        "p1": p1,
+        "t2": round(entry + p2, 1),
+        "p2": p2,
+        "t3": round(entry + p3, 1),
+        "p3": p3,
+    }
 
-        if spot > resistance:
-            smc_reasons.append("5m BOS Breakout")
+
+def analyze_nifty_early_smc(smart_api):
+    abhi = now_ist()
+    to_date = abhi.strftime("%Y-%m-%d %H:%M")
+    from_date = (abhi - timedelta(days=3)).strftime("%Y-%m-%d 09:15")
+
+    try:
+        res = smart_api.getCandleData({
+            "exchange": "NSE",
+            "symboltoken": "99926000",
+            "interval": "THREE_MINUTE",
+            "fromdate": from_date,
+            "todate": to_date
+        })
+    except Exception as e:
+        logging.warning("Candle API rate wait: %s", e)
+        time.sleep(2.0)
+        return None, None
+
+    if not res or not res.get("status") or not res.get("data"):
+        return None, None
+
+    df = pd.DataFrame(res["data"], columns=["Time", "open", "high", "low", "close", "volume"])
+    for col in ["open", "high", "low", "close", "volume"]:
+        df[col] = df[col].astype(float)
+
+    if len(df) < 60:
+        return None, None
+
+    live_spot = round(float(df.iloc[-1]["close"]), 2)
+    df_closed = df.iloc[:-1].reset_index(drop=True)
+    df_closed = add_indicators(df_closed)
+
+    c = df_closed.iloc[-1]
+    p = df_closed.iloc[-2]
+    live_c = df.iloc[-1]
+
+    req = ["ema9", "ema15", "ema50", "res_channel", "sup_channel", "macd", "macd_sig", "supertrend_dir", "rsi", "atr", "adx"]
+    if any(pd.isna(c[k]) for k in req):
+        return None, live_spot
+
+    c_range = c["high"] - c["low"]
+    c_body = abs(c["close"] - c["open"])
+    if c_range <= 0 or (c_body / c_range) < 0.30:
+        return None, live_spot
+    if c_body > (2.0 * c["atr"]):
+        return None, live_spot
+
+    ema_cross_long = ema_9_15_crossed(df_closed, "LONG", lookback=4) and (c["ema9"] > c["ema15"])
+    ema_cross_short = ema_9_15_crossed(df_closed, "SHORT", lookback=4) and (c["ema9"] < c["ema15"])
+
+    sr_break_long = (c["close"] > c["res_channel"]) and (p["close"] <= p["res_channel"])
+    sr_break_short = (c["close"] < c["sup_channel"]) and (p["close"] >= p["sup_channel"])
+
+    ema_push_long = (c["ema9"] > c["ema15"]) and (c["close"] > c["ema9"]) and (p["close"] <= p["ema9"])
+    ema_push_short = (c["ema9"] < c["ema15"]) and (c["close"] < c["ema9"]) and (p["close"] >= p["ema9"])
+
+    bull_sweep, bear_sweep = detect_liquidity_sweep(df_closed)
+    bull_engulf, bear_engulf = detect_engulfing(df_closed)
+    bull_fvg, bear_fvg = detect_fvg_retest(df_closed)
+    bull_fibo, bear_fibo = detect_fibo_golden_pocket(df_closed)
+
+    smc_long = bull_sweep or bull_engulf or bull_fvg or bull_fibo
+    smc_short = bear_sweep or bear_engulf or bear_fvg or bear_fibo
+
+    trigger_long = ema_cross_long or sr_break_long or ema_push_long or smc_long
+    trigger_short = ema_cross_short or sr_break_short or ema_push_short or smc_short
+
+    macd_long = (c["macd"] > c["macd_sig"]) or bull_sweep or bull_engulf
+    macd_short = (c["macd"] < c["macd_sig"]) or bear_sweep or bear_engulf
+
+    trend_long = (c["supertrend_dir"] == 1) or (c["close"] > c["ema50"]) or bull_sweep
+    trend_short = (c["supertrend_dir"] == -1) or (c["close"] < c["ema50"]) or bear_sweep
+
+    if c["adx"] <= 16.0 and not (bull_sweep or bear_sweep or bull_engulf or bear_engulf):
+        return None, live_spot
+
+    live_ok_long = live_c["close"] >= (c["close"] - 0.35 * c["atr"])
+    live_ok_short = live_c["close"] <= (c["close"] + 0.35 * c["atr"])
+
+    long_confirmed = (
+        trigger_long
+        and macd_long
+        and trend_long
+        and live_ok_long
+        and c["close"] > c["open"]
+        and (40 <= c["rsi"] <= 73)
+    )
+
+    short_confirmed = (
+        trigger_short
+        and macd_short
+        and trend_short
+        and live_ok_short
+        and c["close"] < c["open"]
+        and (27 <= c["rsi"] <= 60)
+    )
+
+    if not long_confirmed and not short_confirmed:
+        return None, live_spot
+
+    is_long = long_confirmed
+    setups = []
+    score = 8.4
+    if is_long:
+        if bull_sweep:
+            setups.append("Liquidity Sweep")
+            score += 0.6
+        if bull_engulf:
+            setups.append("SMC Engulfing OB")
+            score += 0.5
+        if bull_fvg:
+            setups.append("FVG Retest")
+            score += 0.5
+        if bull_fibo:
+            setups.append("Fibo 61.8% Pocket")
+            score += 0.5
+        if ema_cross_long or ema_push_long:
+            setups.append("EMA 9/15 Cross")
             score += 0.3
-        if (c1["Close"] < c1["Open"]) and (c0["Close"] > c1["Open"]):
-            smc_reasons.append("Bullish Order Block")
+        if sr_break_long:
+            setups.append("SR(10) Breakout")
+            score += 0.4
+    else:
+        if bear_sweep:
+            setups.append("Liquidity Sweep")
+            score += 0.6
+        if bear_engulf:
+            setups.append("SMC Engulfing OB")
+            score += 0.5
+        if bear_fvg:
+            setups.append("FVG Retest")
+            score += 0.5
+        if bear_fibo:
+            setups.append("Fibo 61.8% Pocket")
+            score += 0.5
+        if ema_cross_short or ema_push_short:
+            setups.append("EMA 9/15 Cross")
             score += 0.3
-        if c0["Low"] > c2["High"]:
-            smc_reasons.append("Bullish FVG")
-            score += 0.2
-        if (c0["Low"] < c1["Low"]) and (c0["Close"] > c1["Close"]):
-            smc_reasons.append("Liquidity Sweep")
-            score += 0.2
-        if (c1["Low"] <= c1["EMA21"] * 1.002) and (spot > c0["EMA9"]):
-            smc_reasons.append("EMA 9/21 Bounce")
-            score += 0.2
+        if sr_break_short:
+            setups.append("SR(10) Breakout")
+            score += 0.4
 
-        if len(smc_reasons) >= 1:
-            strike = int(atm + (cfg["otm_steps"] * step))
-            return {
-                "side": "BUY CALL (CE)",
-                "strike": f"{idx_name} {strike} CE",
-                "spot": round(spot, 1),
-                "adx": round(adx, 1),
-                "rsi": round(rsi, 1),
-                "atr": round(atr, 1),
-                "exp_move": int(expected_spot_move),
-                "support": support,
-                "resistance": resistance,
-                "score": min(9.9, round(score, 1)),
-                "setup": " + ".join(smc_reasons),
-                "est_entry": cfg["est_entry"],
-                "t1": cfg["t1_prem"],
-                "t2": cfg["t2_prem"],
-                "t3": cfg["t3_prem"],
-                "sl": cfg["sl_prem"],
-                "lot": cfg["lot_size"]
-            }
+    if c["adx"] >= 21:
+        score += 0.3
+    accuracy = min(round(score, 1), 9.9)
 
-    # ==================================================================
-    # B. BUY PUT (PE) - CONFIRMED BEARISH GAMMA JUMP
-    # ==================================================================
-    htf_bear = (m15["Close"] < m15["EMA21"]) and (m15["RSI"] < 49)
-    ltf_bear = (spot < c0["EMA9"]) and (c0["EMA9"] < c0["EMA21"]) and (spot < c0["VWAP_ANCHOR"])
-    momentum_bear = (c0["SUPERTREND"] == -1) and (c0["MACD"] < c0["MACD_SIG"])
-    candle_bear = (c0["Close"] < c0["Open"]) and (c0["BODY_PCT"] >= 0.45) and (c0["LOWER_WICK"] < c0["BODY"] * 0.55)
-    rsi_pe_ok = 31 <= rsi <= 47
+    return {
+        "is_long": is_long,
+        "buy_opt": "CE" if is_long else "PE",
+        "sell_opt": "PE" if is_long else "CE",
+        "accuracy": accuracy,
+        "setup_text": " + ".join(setups[:3]),
+        "nifty_spot": live_spot,
+        "atr": round(float(c["atr"]), 2),
+        "adx": round(float(c["adx"]), 1),
+        "rsi": round(float(c["rsi"]), 1)
+    }, live_spot
 
-    if htf_bear and ltf_bear and momentum_bear and candle_bear and rsi_pe_ok:
-        smc_reasons = []
-        score = 9.0
 
-        if spot < support:
-            smc_reasons.append("5m Bearish BOS Breakdown")
-            score += 0.3
-        if (c1["Close"] > c1["Open"]) and (c0["Close"] < c1["Open"]):
-            smc_reasons.append("Bearish Order Block")
-            score += 0.3
-        if c0["High"] < c2["Low"]:
-            smc_reasons.append("Bearish FVG")
-            score += 0.2
-        if (c0["High"] > c1["High"]) and (c0["Close"] < c1["Close"]):
-            smc_reasons.append("Buy-Side Liquidity Sweep")
-            score += 0.2
-        if (c1["High"] >= c1["EMA21"] * 0.998) and (spot < c0["EMA9"]):
-            smc_reasons.append("EMA 9/21 Rejection")
-            score += 0.2
+def format_proj_line(title, p):
+    if not p:
+        return f"• <b>{title}:</b> N/A"
+    return (
+        f"🔹 <b>{title}:</b> <code>{p['symbol']}</code>\n"
+        f"   💰 Entry: <b>Rs {p['entry']}</b> | 🛡️ SL: Rs {p['sl']} (-{p['sl_pts']})\n"
+        f"   🎯 T1: Rs {p['t1']} (<b>+{p['p1']} pts</b>) | T2: Rs {p['t2']} (<b>+{p['p2']} pts</b>) | T3: Rs {p['t3']} (<b>+{p['p3']} pts</b>)"
+    )
 
-        if len(smc_reasons) >= 1:
-            strike = int(atm - (cfg["otm_steps"] * step))
-            return {
-                "side": "BUY PUT (PE)",
-                "strike": f"{idx_name} {strike} PE",
-                "spot": round(spot, 1),
-                "adx": round(adx, 1),
-                "rsi": round(rsi, 1),
-                "atr": round(atr, 1),
-                "exp_move": int(expected_spot_move),
-                "support": support,
-                "resistance": resistance,
-                "score": min(9.9, round(score, 1)),
-                "setup": " + ".join(smc_reasons),
-                "est_entry": cfg["est_entry"],
-                "t1": cfg["t1_prem"],
-                "t2": cfg["t2_prem"],
-                "t3": cfg["t3_prem"],
-                "sl": cfg["sl_prem"],
-                "lot": cfg["lot_size"]
-            }
 
-    return None
+def build_alert_message(sig, buy_projs, sell_quotes, expiry_str, abhi):
+    is_long = sig["is_long"]
+    icon = "🟢" if is_long else "🔴"
+    direction = "BUY CALL (CE)" if is_long else "BUY PUT (PE)"
+    sell_dir = "SELL PUT (PE)" if is_long else "SELL CALL (CE)"
 
-# ==============================================================================
-# 4. CONTINUOUS LIVE SCANNER (4 CYCLES PER RUN)
-# ==============================================================================
+    lines = [
+        f"{icon} <b>JS ALGO 3-IN-1 OPTIONS ({sig['accuracy']}/10)</b>",
+        f"📊 <b>NIFTY:</b> {direction} | Spot: <b>{sig['nifty_spot']}</b>",
+        f"📅 Expiry: {expiry_str} | ADX: {sig['adx']} | RSI: {sig['rsi']}",
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"💎 <b>OPTION BUY ({direction}) — Lowest Premiums:</b>",
+        format_proj_line("1. OTM (Rs 5-12)", buy_projs.get("OTM")),
+        format_proj_line("2. ATM (Lowest)", buy_projs.get("ATM")),
+        format_proj_line("3. ITM (50-pt Lowest)", buy_projs.get("ITM")),
+    ]
 
-def scan_once():
-    now_ist = datetime.now(IST)
-    time_str = now_ist.strftime("%d-%b-%Y %I:%M:%S %p IST")
+    if sell_quotes:
+        lines.append("━━━━━━━━━━━━━━━━━━━━")
+        lines.append(f"🛡️ <b>OPTION SELL ({sell_dir}) — Lowest Premiums:</b>")
+        for tag, lbl in [("OTM", "OTM (Rs 5-12)"), ("ATM", "ATM (Lowest)"), ("ITM", "ITM (50-pt)")]:
+            sq = sell_quotes.get(tag)
+            if sq:
+                s_sl = round(sq["ltp"] * 1.35, 1)
+                s_t = max(round(sq["ltp"] * 0.45, 1), 1.0)
+                lines.append(f"🔸 <b>{lbl}:</b> <code>{sq['symbol']}</code> @ <b>Rs {sq['ltp']}</b> (SL Rs {s_sl} -> Tgt Rs {s_t})")
 
-    if now_ist.weekday() >= 5:
+    lines.extend([
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"📐 <b>Setup:</b> {sig['setup_text']}",
+        f"⏰ {abhi.strftime('%d-%b-%Y %I:%M:%S %p IST')}",
+        "💡 <i>Black-Scholes + ATR projection hai; T1 par partial profit book karke SL entry par laayein.</i>"
+    ])
+    return "\n".join(lines)
+
+
+def run_bot():
+    abhi = now_ist()
+    if not is_market_hours(abhi):
+        logging.info("Market closed (09:15 AM - 03:30 PM Mon-Fri).")
         return
 
-    history = load_history()
+    smart_api = login_angel_one()
+    current_opts, expiry_str, expiry_dt = load_nifty_options_master()
 
-    for idx_name, cfg in INDICES.items():
-        try:
-            df_5m = yf.download(cfg["ticker"], period="5d", interval="5m", progress=False)
-            df_15m = yf.download(cfg["ticker"], period="10d", interval="15m", progress=False)
+    logging.info("JS 3-in-1 Low-Premium Sniper Online | Expiry: %s", expiry_str)
 
-            if df_5m.empty or df_15m.empty:
-                continue
+    start_ts = time.time()
+    last_signal_key = None
 
-            for df in (df_5m, df_15m):
-                if isinstance(df.columns, pd.MultiIndex):
-                    df.columns = df.columns.get_level_values(0)
+    while (time.time() - start_ts) < MAX_SESSION_SEC:
+        abhi = now_ist()
+        if not is_market_hours(abhi):
+            break
 
-            df_5m = compute_indicators(df_5m)
-            df_15m = compute_indicators(df_15m)
-
-            sig = analyze_gamma_setup(idx_name, cfg, df_5m, df_15m, now_ist)
-            if sig:
-                key = f"{idx_name}_{sig['side']}"
-                if key in history:
-                    continue
-
-                history[key] = time.time()
-                emoji = "🟢" if "CALL" in sig["side"] else "🔴"
-
-                msg = (
-                    f"{emoji} <b>OPTIONMASTER 360 — {sig['score']}/10 CONFIRM SIGNAL</b>\n\n"
-                    f"📊 <b>Index:</b> {idx_name} | <b>{sig['side']}</b>\n"
-                    f"🎯 <b>Live Spot:</b> {sig['spot']} | <b>ADX:</b> {sig['adx']} | <b>RSI:</b> {sig['rsi']}\n"
-                    f"🧱 <b>Support:</b> {sig['support']} | <b>Resistance:</b> {sig['resistance']}\n\n"
-                    f"💎 <b>LOW-PREMIUM STRIKE:</b> {sig['strike']}\n"
-                    f"💰 <b>Ideal Entry Zone:</b> {sig['est_entry']} (1 Lot = {sig['lot']} Qty)\n"
-                    f"⚡ <b>Target 1:</b> {sig['t1']}\n"
-                    f"✅ <b>Target 2:</b> {sig['t2']}\n"
-                    f"🚀 <b>Target 3:</b> {sig['t3']}\n"
-                    f"🛡️ <b>Anti-Hunt SL:</b> {sig['sl']}\n\n"
-                    f"📐 <b>Expected Index Move:</b> ~{sig['exp_move']} pts (5m ATR: {sig['atr']})\n"
-                    f"🧠 <b>A-to-Z SMC Setup:</b> {sig['setup']}\n"
-                    f"✅ <b>Confirm:</b> 15m+5m Trend + Supertrend + MACD + VWAP\n"
-                    f"⏰ <b>Time:</b> {time_str}\n"
-                    f"💡 <i>Target 1 hit hote hi partial profit book / SL entry par trail karein!</i>"
+        sig, live_spot = analyze_nifty_early_smc(smart_api)
+        if sig:
+            sig_key = f"{sig['buy_opt']}_{sig['setup_text']}"
+            if sig_key != last_signal_key:
+                buy_q = fetch_all_3_low_strikes(
+                    smart_api, current_opts, sig["nifty_spot"], sig["buy_opt"]
                 )
-                send_telegram(msg)
-                print(f"[{time_str}] Confirm Signal Sent: {sig['strike']}")
+                if buy_q:
+                    buy_projs = {
+                        "OTM": project_strike_points(buy_q.get("OTM"), sig["nifty_spot"], sig["atr"], sig["is_long"], sig["buy_opt"], expiry_dt, (3.0, 6.5, 11.0)),
+                        "ATM": project_strike_points(buy_q.get("ATM"), sig["nifty_spot"], sig["atr"], sig["is_long"], sig["buy_opt"], expiry_dt, (11.0, 20.0, 32.0)),
+                        "ITM": project_strike_points(buy_q.get("ITM"), sig["nifty_spot"], sig["atr"], sig["is_long"], sig["buy_opt"], expiry_dt, (14.0, 25.0, 40.0)),
+                    }
+                    sell_q = fetch_all_3_low_strikes(
+                        smart_api, current_opts, sig["nifty_spot"], sig["sell_opt"]
+                    )
+                    msg = build_alert_message(sig, buy_projs, sell_q, expiry_str, abhi)
+                    send_telegram(msg)
+                    last_signal_key = sig_key
+        else:
+            logging.info("NIFTY Spot %s — Scanning 3-Min A-to-Z SMC...", live_spot)
 
-        except Exception as e:
-            print(f"Error on {idx_name}: {e}")
+        time.sleep(SCAN_INTERVAL_SEC)
 
-    save_history(history)
+    logging.info("Scan cycle completed cleanly.")
+
 
 if __name__ == "__main__":
-    for cycle in range(4):
-        now_check = datetime.now(IST)
-        mins_now = now_check.hour * 60 + now_check.minute
-        if mins_now > (15 * 60 + 25):
-            break
-        print(f"--- Live Cycle {cycle + 1}/4 at {now_check.strftime('%I:%M:%S %p IST')} ---")
-        scan_once()
-        if cycle < 3:
-            time.sleep(65)
-    
+    run_bot()
