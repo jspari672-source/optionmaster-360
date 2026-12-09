@@ -1,17 +1,18 @@
-name: OptionMaster 360 Live Market Scanner
+name: Run Nifty Algo Bot
 
 on:
   schedule:
-    # Mon-Fri 9:15 AM IST to 3:30 PM IST (03:45 to 10:00 UTC) every 5 minutes
     - cron: '*/5 3-10 * * 1-5'
   workflow_dispatch:
 
-permissions:
-  contents: write
+concurrency:
+  group: nifty-smc-algo-live
+  cancel-in-progress: false
 
 jobs:
-  scan-options:
+  run-bot:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
@@ -19,18 +20,18 @@ jobs:
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.10'
 
       - name: Install Libraries
-        run: pip install pandas yfinance requests numpy pytz
+        run: pip install smartapi-python pyotp requests pandas numpy websocket-client logzero
 
-      - name: Run Live Option Chart Scanner
-        run: python option_bot.py
-
-      - name: Save Signal History
-        run: |
-          git config --local user.email "action@github.com"
-          git config --local user.name "GitHub Action"
-          git add sent_option_signals.json || true
-          git commit -m "Update option signal history" || true
-          git push || true
+      - name: Run Nifty Algo
+        env:
+          ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY }}
+          ANGEL_CLIENT_ID: ${{ secrets.ANGEL_CLIENT_ID }}
+          ANGEL_PASSWORD: ${{ secrets.ANGEL_PASSWORD }}
+          ANGEL_TOTP_SECRET: ${{ secrets.ANGEL_TOTP_SECRET }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python nifty_algo.py
+        
