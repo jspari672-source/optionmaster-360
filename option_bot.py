@@ -20,7 +20,7 @@ BASE_DIR = Path(__file__).resolve().parent
 STATE_FILE = BASE_DIR / "coinpulse_state.json"
 
 # --- AAPKA TELEGRAM TOKEN ---
-TOKEN = "9221211203:AAFTZf2XXYeUOKQm8rKda-oghMwxUtTgtcA"
+TOKEN = ":AAFTZf2XXYeUOKQm8rKda-oghMwxUtTgtcA"
 CHAT_ID = "8614440597"
 
 IST = timezone(timedelta(hours=5, minutes=30))
