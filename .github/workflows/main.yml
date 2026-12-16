@@ -2,7 +2,8 @@ name: OptionMaster 360 Live Market Scanner
 
 on:
   schedule:
-    - cron: '*/5 * * * *'
+    # Mon-Fri 03:00 UTC to 10:55 UTC (covers 09:15 AM - 03:30 PM IST)
+    - cron: '*/5 3-10 * * 1-5'
   workflow_dispatch:
 
 permissions:
@@ -23,17 +24,35 @@ jobs:
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.10'
 
-      - name: Install Libraries
-        run: pip install ccxt pandas yfinance requests numpy
+      - name: Install Angel One & Option Libraries
+        run: |
+          pip install --upgrade pip
+          pip install smartapi-python pyotp pandas numpy requests websocket-client logzero
 
       - name: Run Live Option Chart Scanner
-        run: python option_bot.py --once
+        env:
+          OPTIONMASTER_TELEGRAM_TOKEN: ${{ secrets.OPTIONMASTER_TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY }}
+          ANGEL_CLIENT_ID: ${{ secrets.ANGEL_CLIENT_ID }}
+          ANGEL_PASSWORD: ${{ secrets.ANGEL_PASSWORD }}
+          ANGEL_TOTP_SECRET: ${{ secrets.ANGEL_TOTP_SECRET }}
+        run: |
+          if [ -f "algo.py" ]; then
+            python algo.py
+          elif [ -f "option_bot.py" ]; then
+            python option_bot.py
+          else
+            PY_FILE=$(find . -maxdepth 2 -name "*.py" | head -n 1)
+            echo "Running $PY_FILE"
+            python "$PY_FILE"
+          fi
 
       - name: Save Bot State
         run: |
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
-          git add coinpulse_state.json || true
-          git diff --quiet && git diff --staged --quiet || (git commit -m "Update coinpulse state" && git push)
+          git add optionmaster_360_state.json || true
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Update OptionMaster 360 state" && git push)
