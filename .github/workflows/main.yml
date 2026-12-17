@@ -2,7 +2,7 @@ name: OptionMaster 360 Live Market Scanner
 
 on:
   schedule:
-    # Mon-Fri 03:00 UTC to 10:55 UTC (covers 09:15 AM - 03:30 PM IST)
+    # Mon-Fri 03:00 UTC to 10:55 UTC (covers 08:30 AM - 04:25 PM IST)
     - cron: '*/5 3-10 * * 1-5'
   workflow_dispatch:
 
@@ -44,6 +44,8 @@ jobs:
             python algo.py
           elif [ -f "option_bot.py" ]; then
             python option_bot.py
+          elif [ -f "optionmaster_360_pro.py" ]; then
+            python optionmaster_360_pro.py
           else
             PY_FILE=$(find . -maxdepth 2 -name "*.py" | head -n 1)
             echo "Running $PY_FILE"
