@@ -1,14 +1,6 @@
 """
-OptionMaster 360 - Final Complete Live Options Scanner Bot
+OptionMaster 360 - Final Complete Live Options Scanner Bot (Conflict-Fixed)
 Angel One SmartAPI + Telegram + State + Paper/Live Adapter
-All concepts from user's charts:
-EMA 9/15/10/21, SMA/WMA 5/10/20, VWAP, Volume Profile (POC/VAH/VAL),
-RSI (70/30, 50-cross, Divergence), ATR, Volume (Breakout/Divergence/Squeeze/Climax),
-Candlesticks (full list), S/R, Breakout-Retest, Fakeout filters, Wait filters,
-Gap Psychology, Chart Patterns + Advanced Patterns,
-SMC/ICT (BOS, CHOCH, Equal Highs/Lows, Liquidity Sweep, FVG, OB, Breaker,
-Premium/Discount, Asian Range + London Sweep, Judas Swing, Dealing Range),
-CRT (4H + 5m), Risk Management (1-2%, 1:3 RR, Partial, Breakeven, Daily Loss Limit).
 """
 import os
 import json
@@ -33,7 +25,6 @@ def _sf(x, default=0.0):
         return default
 
 
-# ================== CONFIG ==================
 @dataclass
 class Config:
     symbol: str = "NIFTY"
@@ -58,7 +49,6 @@ SYMBOLS = {
 }
 
 
-# ================== STATE ==================
 def load_state() -> Dict:
     if os.path.exists(STATE_FILE):
         try:
@@ -102,7 +92,6 @@ def daily_loss_ok(state: Dict, cfg: Config) -> bool:
 
 # ================== TELEGRAM ==================
 def send_telegram(msg: str) -> bool:
-    # (os.getenv(...) or default) isliye ki GitHub empty secret bhejta hai
     token = (os.getenv("OPTIONMASTER_TELEGRAM_TOKEN") or "9107159543:AAF5grjOlD0Jp7F_T9Vo05R2Ji7Jt75BXas").strip()
     chat_id = (os.getenv("TELEGRAM_CHAT_ID") or "8614440597").strip()
     if not token or not chat_id:
@@ -172,7 +161,6 @@ def fetch_candles(obj, token: str, interval: str = "FIFTEEN_MINUTE", days: int =
         for c in ["open", "high", "low", "close", "volume"]:
             df[c] = pd.to_numeric(df[c], errors="coerce")
         df.dropna(inplace=True)
-        # NIFTY/BANKNIFTY index me volume 0 aata hai -> VWAP/Volume filter break na ho
         if df["volume"].fillna(0).sum() <= 0:
             df["volume"] = 1.0
         return df
@@ -300,7 +288,7 @@ class Indicators:
         return df
 
 
-# ================== CANDLESTICK DETECTOR ==================
+# ================== CANDLESTICK DETECTOR (OVERLAP FIXED) ==================
 class CandlestickDetector:
     @staticmethod
     def body(o, c):
@@ -324,10 +312,12 @@ class CandlestickDetector:
         prior_up = len(df) >= 7 and df["close"].iloc[-2] > df["close"].iloc[-6]
         prior_down = len(df) >= 7 and df["close"].iloc[-2] < df["close"].iloc[-6]
 
-        if body <= 0.1 * rng:
-            if lower >= 2 * body and upper <= 0.15 * rng:
+        # Doji family first (exclusive)
+        is_doji = body <= 0.1 * rng
+        if is_doji:
+            if lower >= 0.5 * rng and upper <= 0.15 * rng:
                 bull.append("Dragonfly_Doji")
-            elif upper >= 2 * body and lower <= 0.15 * rng:
+            elif upper >= 0.5 * rng and lower <= 0.15 * rng:
                 bear.append("Gravestone_Doji")
             elif upper > 0.3 * rng and lower > 0.3 * rng:
                 bull.append("LongLegged_Doji_Wait")
@@ -336,42 +326,54 @@ class CandlestickDetector:
                 bull.append("Standard_Doji_Wait")
                 bear.append("Standard_Doji_Wait")
 
-        if body <= 0.3 * rng and upper > 0.25 * rng and lower > 0.25 * rng:
+        # Spinning Top (exclusive, not doji)
+        if not is_doji and body <= 0.3 * rng and upper > 0.25 * rng and lower > 0.25 * rng:
             bull.append("Spinning_Top_Wait")
             bear.append("Spinning_Top_Wait")
 
+        # Marubozu
         if body >= 0.9 * rng:
-            (bull if c > o else bear).append("Marubozu")
+            if c > o:
+                bull.append("Bullish_Marubozu")
+            else:
+                bear.append("Bearish_Marubozu")
 
-        if lower >= 2 * body and upper <= 0.2 * rng:
-            bull.append("Bullish_Pinbar")
-            if prior_down:
-                bull.append("Hammer")
-            elif prior_up:
-                bear.append("Hanging_Man")
+        # Pinbar / Hammer / Hanging Man / Shooting Star / Inverted Hammer (exclusive)
+        if (not is_doji) and body <= 0.35 * rng:
+            if lower >= 0.5 * rng and upper <= 0.2 * rng:
+                if prior_up:
+                    bear.append("Hanging_Man")
+                elif prior_down:
+                    bull.append("Hammer")
+                else:
+                    bull.append("Bullish_Pinbar")
+            elif upper >= 0.5 * rng and lower <= 0.2 * rng:
+                if prior_down:
+                    bull.append("Inverted_Hammer")
+                elif prior_up:
+                    bear.append("Shooting_Star")
+                else:
+                    bear.append("Bearish_Pinbar")
 
-        if upper >= 2 * body and lower <= 0.2 * rng:
-            bear.append("Bearish_Pinbar")
-            if prior_up:
-                bear.append("Shooting_Star")
-            elif prior_down:
-                bull.append("Inverted_Hammer")
-
+        # Engulfing
         if pc < po and c > o and c >= po and o <= pc and body > self.body(po, pc):
             bull.append("Bullish_Engulfing")
         if pc > po and c < o and c <= po and o >= pc and body > self.body(po, pc):
             bear.append("Bearish_Engulfing")
 
+        # Harami
         if pc < po and c > o and c < po and o > pc and body < self.body(po, pc):
             bull.append("Bullish_Harami")
         if pc > po and c < o and c > po and o < pc and body < self.body(po, pc):
             bear.append("Bearish_Harami")
 
+        # Piercing / Dark Cloud
         if pc < po and c > o and o < pc and c > (po + pc) / 2 and c < po:
             bull.append("Piercing_Line")
         if pc > po and c < o and o > pc and c < (po + pc) / 2 and c > po:
             bear.append("Dark_Cloud_Cover")
 
+        # Morning / Evening Star
         if len(df) >= 4:
             a, b, c3 = df.iloc[-3], df.iloc[-2], df.iloc[-1]
             ba, bb, bc = self.body(a["open"], a["close"]), self.body(b["open"], b["close"]), self.body(c3["open"], c3["close"])
@@ -382,6 +384,7 @@ class CandlestickDetector:
                 if c3["close"] < (a["open"] + a["close"]) / 2 and b["high"] >= a["high"] * 0.999:
                     bear.append("Evening_Star")
 
+        # 3 Soldiers / Crows
         if len(df) >= 3:
             last3 = df.iloc[-3:]
             if all(last3["close"] > last3["open"]) and last3["close"].is_monotonic_increasing:
@@ -389,6 +392,7 @@ class CandlestickDetector:
             if all(last3["close"] < last3["open"]) and last3["close"].is_monotonic_decreasing:
                 bear.append("Three_Black_Crows")
 
+        # 3 Inside / Outside
         if len(df) >= 4:
             a, b, c3 = df.iloc[-3], df.iloc[-2], df.iloc[-1]
             ba, bb = self.body(a["open"], a["close"]), self.body(b["open"], b["close"])
@@ -401,16 +405,17 @@ class CandlestickDetector:
             if a["close"] > a["open"] and b["close"] < b["open"] and b["close"] <= a["open"] and b["open"] >= a["close"] and c3["close"] < b["close"]:
                 bear.append("Three_Outside_Down")
 
+        # Kicker / Tweezer
         if pc < po and o > po and c > o:
             bull.append("Bullish_Kicker")
         if pc > po and o < po and c < o:
             bear.append("Bearish_Kicker")
-
         if abs(l - pl) <= 0.05 * rng and pc < po and c > o:
             bull.append("Tweezer_Bottom")
         if abs(h - ph) <= 0.05 * rng and pc > po and c < o:
             bear.append("Tweezer_Top")
 
+        # Abandoned Baby
         if len(df) >= 4:
             a, b, c3 = df.iloc[-3], df.iloc[-2], df.iloc[-1]
             br = self.rng(b["high"], b["low"])
@@ -634,17 +639,16 @@ class ChartPatternEngine:
             res["rising_wedge"] = True
         if slope_high < -0.002 and slope_low < -0.002 and slope_high < slope_low:
             res["falling_wedge"] = True
-        if abs(slope_high) < 0.001 and slope_low > 0.002:
-            res["triangle"] = True
-        if slope_high < -0.002 and abs(slope_low) < 0.001:
-            res["triangle"] = True
-        if slope_high < -0.001 and slope_low > 0.001:
+        if (abs(slope_high) < 0.001 and slope_low > 0.002) or (slope_high < -0.002 and abs(slope_low) < 0.001) or (slope_high < -0.001 and slope_low > 0.001):
             res["triangle"] = True
 
         impulse = abs(df["close"].iloc[-20] - df["close"].iloc[-12])
         consolidation = df["high"].iloc[-10:].max() - df["low"].iloc[-10:].min()
         if consolidation < 0.5 * impulse:
-            (res.__setitem__("bull_flag", True) if df["close"].iloc[-20] < df["close"].iloc[-12] else res.__setitem__("bear_flag", True))
+            if df["close"].iloc[-20] < df["close"].iloc[-12]:
+                res["bull_flag"] = True
+            else:
+                res["bear_flag"] = True
 
         mid_low = df["low"].iloc[-30:-15].min()
         rim1, rim2 = df["high"].iloc[-30], df["high"].iloc[-5]
@@ -800,14 +804,15 @@ class FilterEngine:
         rng = max(c["high"] - c["low"], 1e-9)
         body = abs(c["close"] - c["open"])
         atr = max(_sf(df["atr"].iloc[-1]), 1e-9)
-        small = body < 0.25 * rng
-        choppy = df["close"].iloc[-5:].std() < 0.3 * atr
-        low_vol = c["volume"] < 0.5 * max(_sf(c["vol_ma"]), 1e-9)
+        small = body < 0.15 * rng
+        choppy = df["close"].iloc[-5:].std() < 0.2 * atr
+        real_vol = df["volume"].sum() > len(df) * 1.5
+        low_vol = real_vol and c["volume"] < 0.4 * max(_sf(c["vol_ma"]), 1e-9)
         hi20, lo20 = df["high"].iloc[-20:].max(), df["low"].iloc[-20:].min()
         r20 = hi20 - lo20
-        mid_wait = r20 > 0 and (lo20 + 0.3 * r20 < c["close"] < hi20 - 0.3 * r20) and r20 < 2.5 * atr
-        big_move_done = (abs(df["close"].iloc[-1] - df["close"].iloc[-6]) > 3 * atr) and small
-        return bool(small or choppy or low_vol or mid_wait or big_move_done)
+        mid_wait = r20 > 0 and (lo20 + 0.35 * r20 < c["close"] < hi20 - 0.35 * r20) and r20 < 1.8 * atr
+        severe = (small and choppy) or low_vol or (mid_wait and r20 < 1.2 * atr)
+        return bool(severe)
 
 
 # ================== SIGNAL & RISK ==================
@@ -860,7 +865,7 @@ class RiskManager:
         )
 
 
-# ================== CONFLUENCE ENGINE ==================
+# ================== CONFLUENCE ENGINE (CONFLICT FIXED) ==================
 class ConfluenceEngine:
     def __init__(self, cfg: Config, strike_step: int = 50):
         self.cfg = cfg
@@ -941,35 +946,41 @@ class ConfluenceEngine:
 
         # Volume
         volma = max(_sf(c["vol_ma"]), 1e-9)
-        if c["volume"] < self.cfg.min_volume_ratio * volma:
-            reasons.append("Low_Volume")
-        prev_high10 = df["high"].iloc[-11:-1].max() if len(df) >= 11 else df["high"].iloc[:-1].max()
-        prev_low10 = df["low"].iloc[-11:-1].min() if len(df) >= 11 else df["low"].iloc[:-1].min()
-        if c["close"] > prev_high10 and c["volume"] > 1.5 * volma:
-            bull += 1.0; reasons.append("HighVol_Breakout_Bull")
-        if c["close"] < prev_low10 and c["volume"] > 1.5 * volma:
-            bear += 1.0; reasons.append("HighVol_Breakdown_Bear")
-        if len(df) >= 10:
-            price_up = c["close"] > df["close"].iloc[-6]
-            vol_down = df["volume"].iloc[-5:].mean() < df["volume"].iloc[-10:-5].mean()
-            if price_up and vol_down:
-                bear += 0.5; reasons.append("Volume_Divergence_Bear")
-            if (not price_up) and vol_down:
-                bull += 0.5; reasons.append("Volume_Divergence_Bull")
-        if _sf(df["vol_ma"].iloc[-1]) < 0.7 * _sf(df["vol_ma"].iloc[-10]):
-            reasons.append("Volume_Squeeze")
-        rng = max(c["high"] - c["low"], 1e-9)
-        if c["volume"] > 3 * volma:
-            if c["high"] - max(c["open"], c["close"]) > 0.5 * rng:
-                bear += 0.5; reasons.append("Buying_Climax")
-            elif min(c["open"], c["close"]) - c["low"] > 0.5 * rng:
-                bull += 0.5; reasons.append("Selling_Climax")
+        real_vol = df["volume"].sum() > len(df) * 1.5
+        if real_vol:
+            if c["volume"] < self.cfg.min_volume_ratio * volma:
+                reasons.append("Low_Volume")
+            prev_high10 = df["high"].iloc[-11:-1].max() if len(df) >= 11 else df["high"].iloc[:-1].max()
+            prev_low10 = df["low"].iloc[-11:-1].min() if len(df) >= 11 else df["low"].iloc[:-1].min()
+            if c["close"] > prev_high10 and c["volume"] > 1.5 * volma:
+                bull += 1.0; reasons.append("HighVol_Breakout_Bull")
+            if c["close"] < prev_low10 and c["volume"] > 1.5 * volma:
+                bear += 1.0; reasons.append("HighVol_Breakdown_Bear")
+            if len(df) >= 10:
+                price_up = c["close"] > df["close"].iloc[-6]
+                vol_down = df["volume"].iloc[-5:].mean() < df["volume"].iloc[-10:-5].mean()
+                if price_up and vol_down:
+                    bear += 0.5; reasons.append("Volume_Divergence_Bear")
+                if (not price_up) and vol_down:
+                    bull += 0.5; reasons.append("Volume_Divergence_Bull")
+            if _sf(df["vol_ma"].iloc[-1]) < 0.7 * _sf(df["vol_ma"].iloc[-10]):
+                reasons.append("Volume_Squeeze")
+            rng = max(c["high"] - c["low"], 1e-9)
+            if c["volume"] > 3 * volma:
+                if c["high"] - max(c["open"], c["close"]) > 0.5 * rng:
+                    bear += 0.5; reasons.append("Buying_Climax")
+                elif min(c["open"], c["close"]) - c["low"] > 0.5 * rng:
+                    bull += 0.5; reasons.append("Selling_Climax")
 
-        # Candlesticks
-        cb, cs = self.candle.detect(df)
+        # Candlesticks (Wait patterns excluded from score)
+        cb_raw, cs_raw = self.candle.detect(df)
+        cb_wait = [x for x in cb_raw if "Wait" in x]
+        cs_wait = [x for x in cs_raw if "Wait" in x]
+        cb = [x for x in cb_raw if "Wait" not in x]
+        cs = [x for x in cs_raw if "Wait" not in x]
         bull += min(2.0 * len(cb), 4.0)
         bear += min(2.0 * len(cs), 4.0)
-        reasons += cb + cs
+        reasons += cb + cs + cb_wait + cs_wait
 
         # SMC
         ms = self.smc.market_structure(df)
@@ -1026,19 +1037,44 @@ class ConfluenceEngine:
         if jud["judas_bear"]:
             bear += 2.0; reasons.append("Judas_Bear_Sweep")
 
-        # Chart Patterns
+        # Chart Patterns (conflict resolved)
         pat = self.patterns.detect(df)
-        if any([pat["double_bottom"], pat["inv_head_shoulders"], pat["falling_wedge"], pat["bull_flag"], pat["cup_handle"], pat["bull_scallop"], pat["triangle"]]):
+        bull_pat = any([pat["double_bottom"], pat["inv_head_shoulders"], pat["falling_wedge"], pat["bull_flag"], pat["cup_handle"], pat["bull_scallop"]])
+        bear_pat = any([pat["double_top"], pat["head_shoulders"], pat["rising_wedge"], pat["bear_flag"]])
+        if bull_pat and not bear_pat:
             bull += 1.5; reasons.append("Bull_ChartPattern")
-        if any([pat["double_top"], pat["head_shoulders"], pat["rising_wedge"], pat["bear_flag"], pat["triangle"]]):
+        elif bear_pat and not bull_pat:
             bear += 1.5; reasons.append("Bear_ChartPattern")
+        elif bull_pat and bear_pat:
+            if c["close"] >= c["ema15"]:
+                bull += 0.75; reasons.append("Bull_ChartPattern_Mixed")
+            else:
+                bear += 0.75; reasons.append("Bear_ChartPattern_Mixed")
+        if pat["triangle"]:
+            prev_high5 = df["high"].iloc[-6:-1].max()
+            prev_low5 = df["low"].iloc[-6:-1].min()
+            if c["close"] > prev_high5:
+                bull += 1.0; reasons.append("Triangle_Breakout_Bull")
+            elif c["close"] < prev_low5:
+                bear += 1.0; reasons.append("Triangle_Breakout_Bear")
+            else:
+                reasons.append("Triangle_Neutral")
 
+        # Advanced Patterns (conflict resolved)
         adv = AdvancedPatterns.detect(df)
-        if any([adv["triple_bottom"], adv["three_drives_bull"], adv["hookah_breakout"], adv["trendline_break_bull"], adv["pennant"]]):
+        adv_bull = any([adv["triple_bottom"], adv["three_drives_bull"], adv["hookah_breakout"], adv["trendline_break_bull"], adv["pennant"]])
+        adv_bear = any([adv["triple_top"], adv["three_drives_bear"], adv["inv_flag_pole"], adv["desc_triangle"], adv["trendline_break_bear"]])
+        if adv_bull and not adv_bear:
             bull += 1.5; reasons.append("AdvBullPattern")
-        if any([adv["triple_top"], adv["three_drives_bear"], adv["inv_flag_pole"], adv["desc_triangle"], adv["trendline_break_bear"]]):
+        elif adv_bear and not adv_bull:
             bear += 1.5; reasons.append("AdvBearPattern")
+        elif adv_bull and adv_bear:
+            if c["close"] >= c["ema15"]:
+                bull += 0.75; reasons.append("AdvBullPattern_Mixed")
+            else:
+                bear += 0.75; reasons.append("AdvBearPattern_Mixed")
 
+        # Gaps
         gaps = GapDetector.detect(df)
         if gaps["gap_and_go"] or gaps["breakaway_gap"]:
             if gaps["gap_up"]:
@@ -1057,18 +1093,22 @@ class ConfluenceEngine:
         elif crt_action == "BUY_PUT":
             bear += 1.5; reasons.append("CRT_Bear_4H_5m")
 
-        # Fakeout & Wait
+        # Fakeout penalty
         fake = self.filters.is_fakeout(df)
         if fake["fake_bull"]:
             bull *= 0.5; reasons.append("Fakeout_Bull_Filter")
         if fake["fake_bear"]:
             bear *= 0.5; reasons.append("Fakeout_Bear_Filter")
+
+        # Severe WAIT filter
         if self.filters.wait_condition(df):
             return TradeSignal("WAIT", symbol, float(c["close"]), 0, 0, max(bull, bear), reasons + ["WAIT_Filter"], timeframe=timeframe)
 
-        if bull >= self.cfg.confluence_threshold and bull > bear + 1:
+        reasons.append(f"BullScore={bull:.1f},BearScore={bear:.1f}")
+
+        if bull >= self.cfg.confluence_threshold and bull >= bear + 0.5:
             return self.rm.build_signal("BUY_CALL", df, bull, reasons, symbol, timeframe)
-        if bear >= self.cfg.confluence_threshold and bear > bull + 1:
+        if bear >= self.cfg.confluence_threshold and bear >= bull + 0.5:
             return self.rm.build_signal("BUY_PUT", df, bear, reasons, symbol, timeframe)
         return TradeSignal("WAIT", symbol, float(c["close"]), 0, 0, max(bull, bear), reasons, timeframe=timeframe)
 
@@ -1165,7 +1205,6 @@ def main():
     current_prices = {}
 
     for sym, meta in SYMBOLS.items():
-        # 4H + 5m for CRT
         df_1h = fetch_candles(obj, meta["token"], "ONE_HOUR", days=10)
         df_4h = resample_4h(df_1h)
         df_5m_crt = fetch_candles(obj, meta["token"], "FIVE_MINUTE", days=3)
@@ -1191,7 +1230,7 @@ def main():
                 f"Entry={sig.entry:.2f} SL={sig.stop_loss:.2f} TP={sig.target:.2f}"
             )
             if sig.reasons:
-                print("Reasons:", ", ".join(sig.reasons[:15]))
+                print("Reasons:", ", ".join(sig.reasons[:18]))
 
             key = f"{sym}_{tf}"
             if sig.action in ("BUY_CALL", "BUY_PUT"):
@@ -1209,7 +1248,7 @@ def main():
                         f"Partial (1R): {sig.partial_price:.2f}\n"
                         f"CRT: {crt}\n"
                         f"Score: {sig.score:.2f}\n"
-                        f"Reasons: {', '.join(sig.reasons[:15])}\n"
+                        f"Reasons: {', '.join(sig.reasons[:18])}\n"
                         f"Time: {datetime.now(IST).strftime('%d-%b %H:%M IST')}"
                     )
                     sent = send_telegram(msg)
