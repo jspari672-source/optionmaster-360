@@ -40,12 +40,12 @@ jobs:
           ANGEL_PASSWORD: ${{ secrets.ANGEL_PASSWORD }}
           ANGEL_TOTP_SECRET: ${{ secrets.ANGEL_TOTP_SECRET }}
         run: |
-          if [ -f "algo.py" ]; then
-            python algo.py
+          if [ -f "options_bot.py" ]; then
+            python options_bot.py
           elif [ -f "option_bot.py" ]; then
             python option_bot.py
-          elif [ -f "optionmaster_360_pro.py" ]; then
-            python optionmaster_360_pro.py
+          elif [ -f "algo.py" ]; then
+            python algo.py
           else
             PY_FILE=$(find . -maxdepth 2 -name "*.py" | head -n 1)
             echo "Running $PY_FILE"
