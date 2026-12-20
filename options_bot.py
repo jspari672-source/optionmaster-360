@@ -1,6 +1,8 @@
 """
-OptionMaster 360 - Final Complete Live Options Scanner Bot (Conflict-Fixed)
+OptionMaster 360 - FINAL STABLE LIVE OPTIONS SCANNER BOT
 Angel One SmartAPI + Telegram + State + Paper/Live Adapter
+Fixes: Market Hours Guard, Fresh Candle Guard, Bull/Bear Reasons Separation,
+Best Signal Per Symbol, Duplicate/Conflict Removal, Cooldown Per Symbol.
 """
 import os
 import json
@@ -25,6 +27,7 @@ def _sf(x, default=0.0):
         return default
 
 
+# ================== CONFIG ==================
 @dataclass
 class Config:
     symbol: str = "NIFTY"
@@ -49,6 +52,31 @@ SYMBOLS = {
 }
 
 
+# ================== MARKET HOURS & FRESH CANDLE ==================
+def is_market_open_ist() -> bool:
+    now = datetime.now(IST)
+    if now.weekday() >= 5:  # Sat/Sun
+        return False
+    return dtime(9, 15) <= now.time() <= dtime(15, 35)
+
+
+def is_candle_fresh(df: pd.DataFrame, tf: str) -> bool:
+    if df is None or len(df) == 0 or not isinstance(df.index, pd.DatetimeIndex):
+        return False
+    now = datetime.now(IST)
+    last_ts = df.index[-1]
+    try:
+        if last_ts.tz is None:
+            last_ts = last_ts.tz_localize("UTC")
+        last_ist = last_ts.tz_convert("Asia/Kolkata").to_pydatetime()
+    except Exception:
+        return False
+    age_min = (now - last_ist).total_seconds() / 60.0
+    max_age = {"5m": 25.0, "15m": 45.0, "1h": 95.0}.get(tf, 45.0)
+    return -5.0 <= age_min <= max_age
+
+
+# ================== STATE ==================
 def load_state() -> Dict:
     if os.path.exists(STATE_FILE):
         try:
@@ -67,10 +95,9 @@ def save_state(state: Dict):
         print("[ERROR] State save failed:", e)
 
 
-def cooldown_ok(state: Dict, key: str, action: str, minutes: int) -> bool:
-    last = state.get(key, {})
-    if last.get("action") != action:
-        return True
+def symbol_cooldown_ok(state: Dict, sym: str, minutes: int) -> bool:
+    """Same symbol par kisi bhi action ka alert cooldown ke andar block."""
+    last = state.get(sym, {})
     ts = last.get("time")
     if not ts:
         return True
@@ -95,7 +122,7 @@ def send_telegram(msg: str) -> bool:
     token = (os.getenv("OPTIONMASTER_TELEGRAM_TOKEN") or "9107159543:AAF5grjOlD0Jp7F_T9Vo05R2Ji7Jt75BXas").strip()
     chat_id = (os.getenv("TELEGRAM_CHAT_ID") or "8614440597").strip()
     if not token or not chat_id:
-        print("[WARN] Telegram token/chat_id missing in secrets")
+        print("[WARN] Telegram token/chat_id missing")
         return False
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     try:
@@ -161,6 +188,7 @@ def fetch_candles(obj, token: str, interval: str = "FIFTEEN_MINUTE", days: int =
         for c in ["open", "high", "low", "close", "volume"]:
             df[c] = pd.to_numeric(df[c], errors="coerce")
         df.dropna(inplace=True)
+        # Index volume 0 aata hai -> VWAP/Volume break na ho
         if df["volume"].fillna(0).sum() <= 0:
             df["volume"] = 1.0
         return df
@@ -288,7 +316,7 @@ class Indicators:
         return df
 
 
-# ================== CANDLESTICK DETECTOR (OVERLAP FIXED) ==================
+# ================== CANDLESTICK DETECTOR ==================
 class CandlestickDetector:
     @staticmethod
     def body(o, c):
@@ -312,7 +340,7 @@ class CandlestickDetector:
         prior_up = len(df) >= 7 and df["close"].iloc[-2] > df["close"].iloc[-6]
         prior_down = len(df) >= 7 and df["close"].iloc[-2] < df["close"].iloc[-6]
 
-        # Doji family first (exclusive)
+        # Doji family (exclusive)
         is_doji = body <= 0.1 * rng
         if is_doji:
             if lower >= 0.5 * rng and upper <= 0.15 * rng:
@@ -326,7 +354,7 @@ class CandlestickDetector:
                 bull.append("Standard_Doji_Wait")
                 bear.append("Standard_Doji_Wait")
 
-        # Spinning Top (exclusive, not doji)
+        # Spinning top (exclusive)
         if not is_doji and body <= 0.3 * rng and upper > 0.25 * rng and lower > 0.25 * rng:
             bull.append("Spinning_Top_Wait")
             bear.append("Spinning_Top_Wait")
@@ -865,7 +893,7 @@ class RiskManager:
         )
 
 
-# ================== CONFLUENCE ENGINE (CONFLICT FIXED) ==================
+# ================== CONFLUENCE ENGINE ==================
 class ConfluenceEngine:
     def __init__(self, cfg: Config, strike_step: int = 50):
         self.cfg = cfg
@@ -882,235 +910,247 @@ class ConfluenceEngine:
         df = Indicators.add_all(df)
         c, prev = df.iloc[-1], df.iloc[-2]
         bull, bear = 0.0, 0.0
-        reasons = []
+        bull_reasons, bear_reasons, neutral_reasons = [], [], []
 
         # EMA
         if c["ema9"] > c["ema15"]:
-            bull += 1.5; reasons.append("EMA9>15_Bull")
+            bull += 1.5; bull_reasons.append("EMA9>15_Bull")
         else:
-            bear += 1.5; reasons.append("EMA9<15_Bear")
+            bear += 1.5; bear_reasons.append("EMA9<15_Bear")
         if c["ema10"] > c["ema21"] and c["close"] > c["ema21"]:
-            bull += 1.0
+            bull += 1.0; bull_reasons.append("EMA10>21_Bull")
         if c["ema10"] < c["ema21"] and c["close"] < c["ema21"]:
-            bear += 1.0
+            bear += 1.0; bear_reasons.append("EMA10<21_Bear")
 
         # WMA/SMA
         if c["wma5"] > c["wma10"] > c["wma20"]:
-            bull += 1.0; reasons.append("WMA_5>10>20_Bull")
+            bull += 1.0; bull_reasons.append("WMA_5>10>20_Bull")
         elif c["wma5"] < c["wma10"] < c["wma20"]:
-            bear += 1.0; reasons.append("WMA_5<10<20_Bear")
+            bear += 1.0; bear_reasons.append("WMA_5<10<20_Bear")
         if c["close"] > c["sma20"]:
-            bull += 0.5
+            bull += 0.5; bull_reasons.append("Above_SMA20")
         else:
-            bear += 0.5
+            bear += 0.5; bear_reasons.append("Below_SMA20")
 
         # VWAP
         if c["close"] > c["vwap"]:
-            bull += 1.0; reasons.append("Above_VWAP")
+            bull += 1.0; bull_reasons.append("Above_VWAP")
         else:
-            bear += 1.0; reasons.append("Below_VWAP")
+            bear += 1.0; bear_reasons.append("Below_VWAP")
         if c["low"] <= c["vwap"] <= c["high"] and c["close"] > c["vwap"]:
-            bull += 1.0; reasons.append("VWAP_Bull_Retest")
+            bull += 1.0; bull_reasons.append("VWAP_Bull_Retest")
         if c["low"] <= c["vwap"] <= c["high"] and c["close"] < c["vwap"]:
-            bear += 1.0; reasons.append("VWAP_Bear_Rejection")
+            bear += 1.0; bear_reasons.append("VWAP_Bear_Rejection")
 
         # Volume Profile
         vp = Indicators.volume_profile(df)
         if c["close"] > vp["vah"]:
-            bull += 1.0; reasons.append("Above_VAH")
+            bull += 1.0; bull_reasons.append("Above_VAH")
         elif c["close"] < vp["val"]:
-            bear += 1.0; reasons.append("Below_VAL")
+            bear += 1.0; bear_reasons.append("Below_VAL")
         elif c["close"] > vp["poc"]:
-            bull += 0.5
+            bull += 0.5; bull_reasons.append("Above_POC")
         else:
-            bear += 0.5
+            bear += 0.5; bear_reasons.append("Below_POC")
 
         # RSI
         if 50 < c["rsi"] < 70:
-            bull += 1.0
+            bull += 1.0; bull_reasons.append("RSI_Bull_Zone")
         elif 30 < c["rsi"] < 50:
-            bear += 1.0
+            bear += 1.0; bear_reasons.append("RSI_Bear_Zone")
         if c["rsi"] > 70:
-            bear += 0.5; reasons.append("RSI_Overbought")
+            bear += 0.5; bear_reasons.append("RSI_Overbought")
         if c["rsi"] < 30:
-            bull += 0.5; reasons.append("RSI_Oversold")
+            bull += 0.5; bull_reasons.append("RSI_Oversold")
         if prev["rsi"] < 50 and c["rsi"] > 50:
-            bull += 1.0; reasons.append("RSI_Bull_50Cross")
+            bull += 1.0; bull_reasons.append("RSI_Bull_50Cross")
         if prev["rsi"] > 50 and c["rsi"] < 50:
-            bear += 1.0; reasons.append("RSI_Bear_50Cross")
+            bear += 1.0; bear_reasons.append("RSI_Bear_50Cross")
         rb, rs = Indicators.rsi_divergence(df)
         if rb:
-            bull += 1.0; reasons.append("RSI_Bull_Divergence")
+            bull += 1.0; bull_reasons.append("RSI_Bull_Divergence")
         if rs:
-            bear += 1.0; reasons.append("RSI_Bear_Divergence")
+            bear += 1.0; bear_reasons.append("RSI_Bear_Divergence")
 
         # Volume
         volma = max(_sf(c["vol_ma"]), 1e-9)
         real_vol = df["volume"].sum() > len(df) * 1.5
         if real_vol:
             if c["volume"] < self.cfg.min_volume_ratio * volma:
-                reasons.append("Low_Volume")
+                neutral_reasons.append("Low_Volume")
             prev_high10 = df["high"].iloc[-11:-1].max() if len(df) >= 11 else df["high"].iloc[:-1].max()
             prev_low10 = df["low"].iloc[-11:-1].min() if len(df) >= 11 else df["low"].iloc[:-1].min()
             if c["close"] > prev_high10 and c["volume"] > 1.5 * volma:
-                bull += 1.0; reasons.append("HighVol_Breakout_Bull")
+                bull += 1.0; bull_reasons.append("HighVol_Breakout_Bull")
             if c["close"] < prev_low10 and c["volume"] > 1.5 * volma:
-                bear += 1.0; reasons.append("HighVol_Breakdown_Bear")
+                bear += 1.0; bear_reasons.append("HighVol_Breakdown_Bear")
             if len(df) >= 10:
                 price_up = c["close"] > df["close"].iloc[-6]
                 vol_down = df["volume"].iloc[-5:].mean() < df["volume"].iloc[-10:-5].mean()
                 if price_up and vol_down:
-                    bear += 0.5; reasons.append("Volume_Divergence_Bear")
+                    bear += 0.5; bear_reasons.append("Volume_Divergence_Bear")
                 if (not price_up) and vol_down:
-                    bull += 0.5; reasons.append("Volume_Divergence_Bull")
+                    bull += 0.5; bull_reasons.append("Volume_Divergence_Bull")
             if _sf(df["vol_ma"].iloc[-1]) < 0.7 * _sf(df["vol_ma"].iloc[-10]):
-                reasons.append("Volume_Squeeze")
+                neutral_reasons.append("Volume_Squeeze")
             rng = max(c["high"] - c["low"], 1e-9)
             if c["volume"] > 3 * volma:
                 if c["high"] - max(c["open"], c["close"]) > 0.5 * rng:
-                    bear += 0.5; reasons.append("Buying_Climax")
+                    bear += 0.5; bear_reasons.append("Buying_Climax")
                 elif min(c["open"], c["close"]) - c["low"] > 0.5 * rng:
-                    bull += 0.5; reasons.append("Selling_Climax")
+                    bull += 0.5; bull_reasons.append("Selling_Climax")
 
-        # Candlesticks (Wait patterns excluded from score)
+        # Candlesticks (Wait patterns neutral)
         cb_raw, cs_raw = self.candle.detect(df)
-        cb_wait = [x for x in cb_raw if "Wait" in x]
-        cs_wait = [x for x in cs_raw if "Wait" in x]
+        wait_items = [x for x in cb_raw + cs_raw if "Wait" in x]
         cb = [x for x in cb_raw if "Wait" not in x]
         cs = [x for x in cs_raw if "Wait" not in x]
         bull += min(2.0 * len(cb), 4.0)
         bear += min(2.0 * len(cs), 4.0)
-        reasons += cb + cs + cb_wait + cs_wait
+        bull_reasons += cb
+        bear_reasons += cs
+        if wait_items:
+            neutral_reasons.append("Indecision_Candle")
 
         # SMC
         ms = self.smc.market_structure(df)
         if ms["bos_bull"]:
-            bull += 2.0; reasons.append("BOS_Bull")
+            bull += 2.0; bull_reasons.append("BOS_Bull")
         if ms["bos_bear"]:
-            bear += 2.0; reasons.append("BOS_Bear")
+            bear += 2.0; bear_reasons.append("BOS_Bear")
         if ms["choch"]:
-            reasons.append("CHOCH")
+            neutral_reasons.append("CHOCH")
         if ms["eq_highs"]:
-            bear += 1.0; reasons.append("Equal_Highs")
+            bear += 1.0; bear_reasons.append("Equal_Highs")
         if ms["eq_lows"]:
-            bull += 1.0; reasons.append("Equal_Lows")
+            bull += 1.0; bull_reasons.append("Equal_Lows")
 
         sw = self.smc.liquidity_sweep(df)
         if sw["bull_sweep"]:
-            bull += 2.0; reasons.append("Bull_Liq_Sweep")
+            bull += 2.0; bull_reasons.append("Bull_Liq_Sweep")
         if sw["bear_sweep"]:
-            bear += 2.0; reasons.append("Bear_Liq_Sweep")
+            bear += 2.0; bear_reasons.append("Bear_Liq_Sweep")
 
         sess = self.smc.asian_london_sweep(df)
         if sess["london_bull_sweep"]:
-            bull += 2.0; reasons.append("London_Bull_Sweep")
+            bull += 2.0; bull_reasons.append("London_Bull_Sweep")
         if sess["london_bear_sweep"]:
-            bear += 2.0; reasons.append("London_Bear_Sweep")
+            bear += 2.0; bear_reasons.append("London_Bear_Sweep")
 
         fvg = self.smc.fvg(df)
         if fvg["bull_fvg"] and fvg["bull_fvg"][0] <= c["close"] <= fvg["bull_fvg"][1]:
-            bull += 1.5; reasons.append("Bull_FVG_Retest")
+            bull += 1.5; bull_reasons.append("Bull_FVG_Retest")
         if fvg["bear_fvg"] and fvg["bear_fvg"][0] <= c["close"] <= fvg["bear_fvg"][1]:
-            bear += 1.5; reasons.append("Bear_FVG_Retest")
+            bear += 1.5; bear_reasons.append("Bear_FVG_Retest")
 
         ob = self.smc.order_block(df)
         if ob["bull_ob"] and ob["bull_ob"][0] <= c["close"] <= ob["bull_ob"][1]:
-            bull += 1.5; reasons.append("Bull_OB_Retest")
+            bull += 1.5; bull_reasons.append("Bull_OB_Retest")
         if ob["bear_ob"] and ob["bear_ob"][0] <= c["close"] <= ob["bear_ob"][1]:
-            bear += 1.5; reasons.append("Bear_OB_Retest")
+            bear += 1.5; bear_reasons.append("Bear_OB_Retest")
 
         brk = self.smc.breaker(df)
         if brk["bull_breaker"]:
-            bull += 1.0; reasons.append("Bull_Breaker")
+            bull += 1.0; bull_reasons.append("Bull_Breaker")
         if brk["bear_breaker"]:
-            bear += 1.0; reasons.append("Bear_Breaker")
+            bear += 1.0; bear_reasons.append("Bear_Breaker")
 
         pd_state = self.smc.premium_discount(df)
         if pd_state == "discount":
-            bull += 0.5; reasons.append("Discount_Zone")
+            bull += 0.5; bull_reasons.append("Discount_Zone")
         elif pd_state == "premium":
-            bear += 0.5; reasons.append("Premium_Zone")
+            bear += 0.5; bear_reasons.append("Premium_Zone")
 
         jud = self.smc.judas_swing(df)
         if jud["judas_bull"]:
-            bull += 2.0; reasons.append("Judas_Bull_Sweep")
+            bull += 2.0; bull_reasons.append("Judas_Bull_Sweep")
         if jud["judas_bear"]:
-            bear += 2.0; reasons.append("Judas_Bear_Sweep")
+            bear += 2.0; bear_reasons.append("Judas_Bear_Sweep")
 
-        # Chart Patterns (conflict resolved)
+        # Chart Patterns
         pat = self.patterns.detect(df)
         bull_pat = any([pat["double_bottom"], pat["inv_head_shoulders"], pat["falling_wedge"], pat["bull_flag"], pat["cup_handle"], pat["bull_scallop"]])
         bear_pat = any([pat["double_top"], pat["head_shoulders"], pat["rising_wedge"], pat["bear_flag"]])
         if bull_pat and not bear_pat:
-            bull += 1.5; reasons.append("Bull_ChartPattern")
+            bull += 1.5; bull_reasons.append("Bull_ChartPattern")
         elif bear_pat and not bull_pat:
-            bear += 1.5; reasons.append("Bear_ChartPattern")
+            bear += 1.5; bear_reasons.append("Bear_ChartPattern")
         elif bull_pat and bear_pat:
             if c["close"] >= c["ema15"]:
-                bull += 0.75; reasons.append("Bull_ChartPattern_Mixed")
+                bull += 0.75; bull_reasons.append("Bull_ChartPattern_Mixed")
             else:
-                bear += 0.75; reasons.append("Bear_ChartPattern_Mixed")
+                bear += 0.75; bear_reasons.append("Bear_ChartPattern_Mixed")
         if pat["triangle"]:
             prev_high5 = df["high"].iloc[-6:-1].max()
             prev_low5 = df["low"].iloc[-6:-1].min()
             if c["close"] > prev_high5:
-                bull += 1.0; reasons.append("Triangle_Breakout_Bull")
+                bull += 1.0; bull_reasons.append("Triangle_Breakout_Bull")
             elif c["close"] < prev_low5:
-                bear += 1.0; reasons.append("Triangle_Breakout_Bear")
+                bear += 1.0; bear_reasons.append("Triangle_Breakout_Bear")
             else:
-                reasons.append("Triangle_Neutral")
+                neutral_reasons.append("Triangle_Neutral")
 
-        # Advanced Patterns (conflict resolved)
+        # Advanced Patterns
         adv = AdvancedPatterns.detect(df)
         adv_bull = any([adv["triple_bottom"], adv["three_drives_bull"], adv["hookah_breakout"], adv["trendline_break_bull"], adv["pennant"]])
         adv_bear = any([adv["triple_top"], adv["three_drives_bear"], adv["inv_flag_pole"], adv["desc_triangle"], adv["trendline_break_bear"]])
         if adv_bull and not adv_bear:
-            bull += 1.5; reasons.append("AdvBullPattern")
+            bull += 1.5; bull_reasons.append("AdvBullPattern")
         elif adv_bear and not adv_bull:
-            bear += 1.5; reasons.append("AdvBearPattern")
+            bear += 1.5; bear_reasons.append("AdvBearPattern")
         elif adv_bull and adv_bear:
             if c["close"] >= c["ema15"]:
-                bull += 0.75; reasons.append("AdvBullPattern_Mixed")
+                bull += 0.75; bull_reasons.append("AdvBullPattern_Mixed")
             else:
-                bear += 0.75; reasons.append("AdvBearPattern_Mixed")
+                bear += 0.75; bear_reasons.append("AdvBearPattern_Mixed")
 
         # Gaps
         gaps = GapDetector.detect(df)
         if gaps["gap_and_go"] or gaps["breakaway_gap"]:
             if gaps["gap_up"]:
-                bull += 1.0; reasons.append("GapUp_GoOrBreakaway")
+                bull += 1.0; bull_reasons.append("GapUp_GoOrBreakaway")
             if gaps["gap_down"]:
-                bear += 1.0; reasons.append("GapDown_GoOrBreakaway")
+                bear += 1.0; bear_reasons.append("GapDown_GoOrBreakaway")
         if gaps["exhaustion_gap"]:
             if gaps["gap_up"]:
-                bear += 1.0; reasons.append("GapUp_Exhaustion")
+                bear += 1.0; bear_reasons.append("GapUp_Exhaustion")
             if gaps["gap_down"]:
-                bull += 1.0; reasons.append("GapDown_Exhaustion")
+                bull += 1.0; bull_reasons.append("GapDown_Exhaustion")
 
         # CRT
         if crt_action == "BUY_CALL":
-            bull += 1.5; reasons.append("CRT_Bull_4H_5m")
+            bull += 1.5; bull_reasons.append("CRT_Bull_4H_5m")
         elif crt_action == "BUY_PUT":
-            bear += 1.5; reasons.append("CRT_Bear_4H_5m")
+            bear += 1.5; bear_reasons.append("CRT_Bear_4H_5m")
 
         # Fakeout penalty
         fake = self.filters.is_fakeout(df)
         if fake["fake_bull"]:
-            bull *= 0.5; reasons.append("Fakeout_Bull_Filter")
+            bull *= 0.5; bear_reasons.append("Fakeout_Bull_Filter")
         if fake["fake_bear"]:
-            bear *= 0.5; reasons.append("Fakeout_Bear_Filter")
+            bear *= 0.5; bull_reasons.append("Fakeout_Bear_Filter")
+
+        # Dedupe
+        bull_reasons = list(dict.fromkeys(bull_reasons))
+        bear_reasons = list(dict.fromkeys(bear_reasons))
+        neutral_reasons = list(dict.fromkeys(neutral_reasons))
 
         # Severe WAIT filter
         if self.filters.wait_condition(df):
-            return TradeSignal("WAIT", symbol, float(c["close"]), 0, 0, max(bull, bear), reasons + ["WAIT_Filter"], timeframe=timeframe)
-
-        reasons.append(f"BullScore={bull:.1f},BearScore={bear:.1f}")
+            all_reasons = bull_reasons + bear_reasons + neutral_reasons + ["WAIT_Filter"]
+            return TradeSignal("WAIT", symbol, float(c["close"]), 0, 0, max(bull, bear), all_reasons, timeframe=timeframe)
 
         if bull >= self.cfg.confluence_threshold and bull >= bear + 0.5:
+            reasons = bull_reasons + neutral_reasons
+            reasons.append(f"Bull={bull:.1f} Bear={bear:.1f}")
             return self.rm.build_signal("BUY_CALL", df, bull, reasons, symbol, timeframe)
         if bear >= self.cfg.confluence_threshold and bear >= bull + 0.5:
+            reasons = bear_reasons + neutral_reasons
+            reasons.append(f"Bull={bull:.1f} Bear={bear:.1f}")
             return self.rm.build_signal("BUY_PUT", df, bear, reasons, symbol, timeframe)
-        return TradeSignal("WAIT", symbol, float(c["close"]), 0, 0, max(bull, bear), reasons, timeframe=timeframe)
+
+        all_reasons = bull_reasons + bear_reasons + neutral_reasons
+        return TradeSignal("WAIT", symbol, float(c["close"]), 0, 0, max(bull, bear), all_reasons, timeframe=timeframe)
 
 
 # ================== BROKER / PAPER ==================
@@ -1195,6 +1235,10 @@ def main():
         print("[STOP] Daily loss limit hit.")
         return
 
+    if not is_market_open_ist():
+        print(f"[SKIP] Market closed (IST {datetime.now(IST).strftime('%d-%b %H:%M')}). No alerts sent.")
+        return
+
     obj = angel_login()
     if obj is None:
         print("[INFO] Angel credentials missing/invalid - exiting cleanly")
@@ -1211,6 +1255,8 @@ def main():
         crt = crt_confirm(df_4h, df_5m_crt)
         print(f"[CRT] {sym} -> {crt}")
 
+        candidates: List[TradeSignal] = []
+
         for tf in cfg.timeframes:
             api_tf = interval_map.get(tf)
             if not api_tf:
@@ -1219,6 +1265,9 @@ def main():
             df = fetch_candles(obj, meta["token"], api_tf, days=10)
             if df is None or len(df) < 50:
                 print(f"[WARN] Not enough data for {sym} {tf}")
+                continue
+            if not is_candle_fresh(df, tf):
+                print(f"[SKIP] {sym} {tf} stale candle - no alert")
                 continue
             current_prices[sym] = float(df["close"].iloc[-1])
 
@@ -1230,42 +1279,50 @@ def main():
                 f"Entry={sig.entry:.2f} SL={sig.stop_loss:.2f} TP={sig.target:.2f}"
             )
             if sig.reasons:
-                print("Reasons:", ", ".join(sig.reasons[:18]))
+                print("Reasons:", ", ".join(sig.reasons[:15]))
 
-            key = f"{sym}_{tf}"
             if sig.action in ("BUY_CALL", "BUY_PUT"):
-                if not daily_loss_ok(state, cfg):
-                    print("[SKIP] Daily loss limit")
-                    continue
-                if cooldown_ok(state, key, sig.action, cfg.cooldown_minutes):
-                    msg = (
-                        f"🚀 <b>{sym} {tf} SIGNAL</b>\n"
-                        f"Action: <b>{sig.action}</b>\n"
-                        f"Option: <b>{int(sig.strike)} {sig.option_type}</b>\n"
-                        f"Spot Entry: {sig.entry:.2f}\n"
-                        f"Stop Loss: {sig.stop_loss:.2f}\n"
-                        f"Target (1:{cfg.rr_target:.0f} RR): {sig.target:.2f}\n"
-                        f"Partial (1R): {sig.partial_price:.2f}\n"
-                        f"CRT: {crt}\n"
-                        f"Score: {sig.score:.2f}\n"
-                        f"Reasons: {', '.join(sig.reasons[:18])}\n"
-                        f"Time: {datetime.now(IST).strftime('%d-%b %H:%M IST')}"
-                    )
-                    sent = send_telegram(msg)
-                    state[key] = {
-                        "action": sig.action,
-                        "time": datetime.now(IST).isoformat(),
-                        "score": round(sig.score, 2),
-                        "option": f"{int(sig.strike)}{sig.option_type}",
-                    }
-                    broker.place_option_order(sig)
-                    record_paper_trade(state, sig)
-                    if not sent:
-                        print(f"[WARN] Telegram not sent for {key}, signal recorded locally")
-                else:
-                    print(f"[COOLDOWN] {key} {sig.action} skipped")
+                candidates.append(sig)
             else:
                 print(f"[NO ALERT] {sym} {tf} action={sig.action}")
+
+        # Best single signal per symbol
+        if candidates:
+            best = max(candidates, key=lambda s: s.score)
+            key = best.symbol
+
+            if not daily_loss_ok(state, cfg):
+                print("[SKIP] Daily loss limit")
+            elif not symbol_cooldown_ok(state, key, cfg.cooldown_minutes):
+                print(f"[COOLDOWN] {key} skipped for {cfg.cooldown_minutes} min")
+            else:
+                msg = (
+                    f"🚀 <b>{sym} {best.timeframe} SIGNAL</b>\n"
+                    f"Action: <b>{best.action}</b>\n"
+                    f"Option: <b>{int(best.strike)} {best.option_type}</b>\n"
+                    f"Spot Entry: {best.entry:.2f}\n"
+                    f"Stop Loss: {best.stop_loss:.2f}\n"
+                    f"Target (1:{cfg.rr_target:.0f} RR): {best.target:.2f}\n"
+                    f"Partial (1R): {best.partial_price:.2f}\n"
+                    f"CRT: {crt}\n"
+                    f"Score: {best.score:.2f}\n"
+                    f"Reasons: {', '.join(best.reasons[:15])}\n"
+                    f"Time: {datetime.now(IST).strftime('%d-%b %H:%M IST')}"
+                )
+                sent = send_telegram(msg)
+                state[key] = {
+                    "action": best.action,
+                    "time": datetime.now(IST).isoformat(),
+                    "score": round(best.score, 2),
+                    "option": f"{int(best.strike)}{best.option_type}",
+                    "timeframe": best.timeframe,
+                }
+                broker.place_option_order(best)
+                record_paper_trade(state, best)
+                if not sent:
+                    print(f"[WARN] Telegram not sent for {key}, signal recorded locally")
+        else:
+            print(f"[NO ALERT] {sym} has no valid signal on any timeframe")
 
     manage_paper_trades(state, current_prices)
     state["last_run"] = datetime.now(IST).isoformat()
