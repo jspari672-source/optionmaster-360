@@ -102,8 +102,9 @@ def daily_loss_ok(state: Dict, cfg: Config) -> bool:
 
 # ================== TELEGRAM ==================
 def send_telegram(msg: str) -> bool:
-    token = os.getenv("OPTIONMASTER_TELEGRAM_TOKEN", "9107159543:AAF5grjOlD0Jp7F_T9Vo05R2Ji7Jt75BXas").strip()
-    chat_id = os.getenv("TELEGRAM_CHAT_ID", "8614440597").strip()
+    # (os.getenv(...) or default) isliye ki GitHub empty secret bhejta hai
+    token = (os.getenv("OPTIONMASTER_TELEGRAM_TOKEN") or "9107159543:AAF5grjOlD0Jp7F_T9Vo05R2Ji7Jt75BXas").strip()
+    chat_id = (os.getenv("TELEGRAM_CHAT_ID") or "8614440597").strip()
     if not token or not chat_id:
         print("[WARN] Telegram token/chat_id missing in secrets")
         return False
@@ -123,10 +124,10 @@ def send_telegram(msg: str) -> bool:
 
 # ================== ANGEL ONE ==================
 def angel_login():
-    api_key = os.getenv("ANGEL_API_KEY", "PWteqQyK").strip()
-    client_id = os.getenv("ANGEL_CLIENT_ID", "J53344693").strip()
-    password = os.getenv("ANGEL_PASSWORD", "1992").strip()
-    totp_secret = os.getenv("ANGEL_TOTP_SECRET", "ZU4PXBTL546UV3AKOJSOK2PPTY").strip()
+    api_key = (os.getenv("ANGEL_API_KEY") or "PWteqQyK").strip()
+    client_id = (os.getenv("ANGEL_CLIENT_ID") or "J53344693").strip()
+    password = (os.getenv("ANGEL_PASSWORD") or "1992").strip()
+    totp_secret = (os.getenv("ANGEL_TOTP_SECRET") or "ZU4PXBTL546UV3AKOJSOK2PPTY").strip()
     if not all([api_key, client_id, password, totp_secret]):
         print("[WARN] Angel One secrets missing")
         return None
@@ -166,11 +167,14 @@ def fetch_candles(obj, token: str, interval: str = "FIFTEEN_MINUTE", days: int =
             return None
         raw = raw.iloc[:, :6]
         raw.columns = ["timestamp", "open", "high", "low", "close", "volume"]
-        raw["timestamp"] = pd.to_datetime(raw["timestamp"])
+        raw["timestamp"] = pd.to_datetime(raw["timestamp"], utc=True)
         df = raw.set_index("timestamp").sort_index()
         for c in ["open", "high", "low", "close", "volume"]:
             df[c] = pd.to_numeric(df[c], errors="coerce")
         df.dropna(inplace=True)
+        # NIFTY/BANKNIFTY index me volume 0 aata hai -> VWAP/Volume filter break na ho
+        if df["volume"].fillna(0).sum() <= 0:
+            df["volume"] = 1.0
         return df
     except Exception as e:
         print("[ERROR] fetch_candles:", e)
@@ -510,17 +514,18 @@ class SMCEngine:
                 res["bear_breaker"] = True
         return res
 
-    def premium_discount(self, df):
-        if len(df) < 20:
-            return "unknown"
-        tail = df.tail(50)
-        hi, lo = tail["high"].max(), tail["low"].min()
-        mid = (hi + lo) / 2
-        return "premium" if df["close"].iloc[-1] > mid else "discount"
-
     def dealing_range(self, df):
         tail = df.tail(60)
         return float(tail["high"].max()), float(tail["low"].min())
+
+    def premium_discount(self, df):
+        if len(df) < 20:
+            return "unknown"
+        hi, lo = self.dealing_range(df)
+        if hi <= lo:
+            return "unknown"
+        mid = (hi + lo) / 2
+        return "premium" if df["close"].iloc[-1] > mid else "discount"
 
     def _ist_index(self, df):
         if not isinstance(df.index, pd.DatetimeIndex) or len(df) == 0:
@@ -846,7 +851,7 @@ class RiskManager:
             opt = "PE"
         else:
             return TradeSignal("WAIT", symbol, entry, 0, 0, score, reasons, timeframe=timeframe)
-        strike = round(entry / self.strike_step) * self.strike_step
+        strike = int((entry + self.strike_step / 2) // self.strike_step) * self.strike_step
         risk_amt = self.cfg.capital * (self.cfg.risk_per_trade_pct / 100.0)
         lots = max(1, int(risk_amt / max(risk, 1e-6)))
         return TradeSignal(
@@ -1207,15 +1212,17 @@ def main():
                         f"Reasons: {', '.join(sig.reasons[:15])}\n"
                         f"Time: {datetime.now(IST).strftime('%d-%b %H:%M IST')}"
                     )
-                    if send_telegram(msg):
-                        state[key] = {
-                            "action": sig.action,
-                            "time": datetime.now(IST).isoformat(),
-                            "score": round(sig.score, 2),
-                            "option": f"{int(sig.strike)}{sig.option_type}",
-                        }
-                        broker.place_option_order(sig)
-                        record_paper_trade(state, sig)
+                    sent = send_telegram(msg)
+                    state[key] = {
+                        "action": sig.action,
+                        "time": datetime.now(IST).isoformat(),
+                        "score": round(sig.score, 2),
+                        "option": f"{int(sig.strike)}{sig.option_type}",
+                    }
+                    broker.place_option_order(sig)
+                    record_paper_trade(state, sig)
+                    if not sent:
+                        print(f"[WARN] Telegram not sent for {key}, signal recorded locally")
                 else:
                     print(f"[COOLDOWN] {key} {sig.action} skipped")
             else:
