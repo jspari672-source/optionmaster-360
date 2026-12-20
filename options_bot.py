@@ -102,8 +102,8 @@ def daily_loss_ok(state: Dict, cfg: Config) -> bool:
 
 # ================== TELEGRAM ==================
 def send_telegram(msg: str) -> bool:
-    token = os.getenv("OPTIONMASTER_TELEGRAM_TOKEN", "").strip()
-    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    token = os.getenv("OPTIONMASTER_TELEGRAM_TOKEN", "9107159543:AAF5grjOlD0Jp7F_T9Vo05R2Ji7Jt75BXas").strip()
+    chat_id = os.getenv("TELEGRAM_CHAT_ID", "8614440597").strip()
     if not token or not chat_id:
         print("[WARN] Telegram token/chat_id missing in secrets")
         return False
