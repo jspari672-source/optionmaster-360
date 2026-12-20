@@ -4,5 +4,108 @@
   "sent_signals": {
     "SENSEX_CE_10_1": "10:40:29"
   },
-  "last_run": "2026-12-21T00:45:17.730647+05:30"
+  "last_run": "2026-12-21T01:16:52.025838+05:30",
+  "NIFTY_5m": {
+    "action": "BUY_PUT",
+    "time": "2026-12-21T01:16:47.425882+05:30",
+    "score": 6.5,
+    "option": "25750PE"
+  },
+  "paper_trades": [
+    {
+      "time": "2026-12-21T01:16:47.425915+05:30",
+      "symbol": "NIFTY",
+      "timeframe": "5m",
+      "action": "BUY_PUT",
+      "option": "25750PE",
+      "entry": 25728.55,
+      "sl": 25831.46,
+      "tp": 25419.81,
+      "partial": 25625.64,
+      "score": 6.5,
+      "reasons": [
+        "EMA9>15_Bull",
+        "Above_VWAP",
+        "RSI_Bear_50Cross",
+        "Standard_Doji_Wait",
+        "Standard_Doji_Wait",
+        "CHOCH",
+        "Bear_FVG_Retest",
+        "Discount_Zone",
+        "Bear_ChartPattern",
+        "GapDown_GoOrBreakaway",
+        "BullScore=3.5,BearScore=6.5"
+      ],
+      "lots": 9,
+      "status": "OPEN"
+    },
+    {
+      "time": "2026-12-21T01:16:50.327295+05:30",
+      "symbol": "BANKNIFTY",
+      "timeframe": "15m",
+      "action": "BUY_CALL",
+      "option": "63900CE",
+      "entry": 63909.6,
+      "sl": 63653.96,
+      "tp": 64676.52,
+      "partial": 64165.24,
+      "score": 10.25,
+      "reasons": [
+        "EMA9>15_Bull",
+        "WMA_5>10>20_Bull",
+        "Above_VWAP",
+        "RSI_Bear_Divergence",
+        "Standard_Doji_Wait",
+        "Standard_Doji_Wait",
+        "BOS_Bull",
+        "Bear_FVG_Retest",
+        "Premium_Zone",
+        "Bull_ChartPattern_Mixed",
+        "AdvBullPattern",
+        "BullScore=10.2,BearScore=3.5"
+      ],
+      "lots": 3,
+      "status": "OPEN"
+    },
+    {
+      "time": "2026-12-21T01:16:52.025826+05:30",
+      "symbol": "BANKNIFTY",
+      "timeframe": "5m",
+      "action": "BUY_CALL",
+      "option": "63900CE",
+      "entry": 63909.6,
+      "sl": 63653.96,
+      "tp": 64676.52,
+      "partial": 64165.24,
+      "score": 6.5,
+      "reasons": [
+        "EMA9>15_Bull",
+        "Above_VWAP",
+        "RSI_Bear_Divergence",
+        "Standard_Doji_Wait",
+        "Standard_Doji_Wait",
+        "Equal_Highs",
+        "Equal_Lows",
+        "Bear_FVG_Retest",
+        "Premium_Zone",
+        "Bear_ChartPattern_Mixed",
+        "AdvBullPattern",
+        "BullScore=6.5,BearScore=5.2"
+      ],
+      "lots": 3,
+      "status": "OPEN"
+    }
+  ],
+  "BANKNIFTY_15m": {
+    "action": "BUY_CALL",
+    "time": "2026-12-21T01:16:50.327259+05:30",
+    "score": 10.25,
+    "option": "63900CE"
+  },
+  "BANKNIFTY_5m": {
+    "action": "BUY_CALL",
+    "time": "2026-12-21T01:16:52.025801+05:30",
+    "score": 6.5,
+    "option": "63900CE"
+  }
 }
