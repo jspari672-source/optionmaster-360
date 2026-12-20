@@ -124,8 +124,8 @@ def send_telegram(msg: str) -> bool:
 # ================== ANGEL ONE ==================
 def angel_login():
     api_key = os.getenv("ANGEL_API_KEY", "").strip()
-    client_id = os.getenv("ANGEL_CLIENT_ID", "").strip()
-    password = os.getenv("ANGEL_PASSWORD", "").strip()
+    client_id = os.getenv("ANGEL_CLIENT_ID", "J53344693").strip()
+    password = os.getenv("ANGEL_PASSWORD", "1992").strip()
     totp_secret = os.getenv("ANGEL_TOTP_SECRET", "").strip()
     if not all([api_key, client_id, password, totp_secret]):
         print("[WARN] Angel One secrets missing")
