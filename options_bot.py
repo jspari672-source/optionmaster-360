@@ -123,7 +123,7 @@ def send_telegram(msg: str) -> bool:
 
 # ================== ANGEL ONE ==================
 def angel_login():
-    api_key = os.getenv("ANGEL_API_KEY", "").strip()
+    api_key = os.getenv("ANGEL_API_KEY", "PWteqQyK").strip()
     client_id = os.getenv("ANGEL_CLIENT_ID", "J53344693").strip()
     password = os.getenv("ANGEL_PASSWORD", "1992").strip()
     totp_secret = os.getenv("ANGEL_TOTP_SECRET", "").strip()
