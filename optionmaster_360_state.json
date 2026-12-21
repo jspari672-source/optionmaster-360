@@ -4,7 +4,7 @@
   "sent_signals": {
     "SENSEX_CE_10_1": "10:40:29"
   },
-  "last_run": "2026-12-21T09:37:39.062067+05:30",
+  "last_run": "2026-12-21T09:44:20.112509+05:30",
   "NIFTY_5m": {
     "action": "BUY_PUT",
     "time": "2026-12-21T01:16:47.425882+05:30",
@@ -122,6 +122,72 @@
       ],
       "lots": 3,
       "status": "OPEN"
+    },
+    {
+      "time": "2026-12-21T09:43:59.376554+05:30",
+      "symbol": "NIFTY",
+      "timeframe": "5m",
+      "action": "BUY_PUT",
+      "option": "25600PE",
+      "entry": 25609.65,
+      "sl": 25712.09,
+      "tp": 25302.33,
+      "tp1": 25507.21,
+      "tp2": 25404.77,
+      "tp3": 25302.33,
+      "partial": 25507.21,
+      "score": 11.0,
+      "reasons": [
+        "EMA9_Below_15_Bear",
+        "EMA10_Below_21_Bear",
+        "WMA_5_10_20_Bear",
+        "Below_SMA20",
+        "Below_VWAP",
+        "VWAP_Bear_Rejection",
+        "Below_POC",
+        "BOS_Bear",
+        "Equal_Highs",
+        "Bear_ChartPattern",
+        "Bull=3.0 Bear=11.0"
+      ],
+      "lots": 9,
+      "status": "OPEN",
+      "tp1_hit": false,
+      "tp2_hit": false,
+      "tp3_hit": false
+    },
+    {
+      "time": "2026-12-21T09:44:20.112483+05:30",
+      "symbol": "BANKNIFTY",
+      "timeframe": "5m",
+      "action": "BUY_PUT",
+      "option": "63300PE",
+      "entry": 63257.7,
+      "sl": 63510.73,
+      "tp": 62498.61,
+      "tp1": 63004.67,
+      "tp2": 62751.64,
+      "tp3": 62498.61,
+      "partial": 63004.67,
+      "score": 11.5,
+      "reasons": [
+        "EMA9_Below_15_Bear",
+        "EMA10_Below_21_Bear",
+        "WMA_5_10_20_Bear",
+        "Below_SMA20",
+        "Below_VWAP",
+        "Below_VAL",
+        "RSI_Bear_Divergence",
+        "BOS_Bear",
+        "Equal_Highs",
+        "Bear_ChartPattern",
+        "Bull=6.0 Bear=11.5"
+      ],
+      "lots": 3,
+      "status": "OPEN",
+      "tp1_hit": false,
+      "tp2_hit": false,
+      "tp3_hit": false
     }
   ],
   "BANKNIFTY_15m": {
@@ -138,9 +204,18 @@
   },
   "BANKNIFTY": {
     "action": "BUY_PUT",
-    "time": "2026-12-21T09:29:50.392735+05:30",
-    "score": 7.75,
+    "time": "2026-12-21T09:44:20.112445+05:30",
+    "score": 11.5,
     "option": "63300PE",
-    "timeframe": "15m"
+    "timeframe": "5m",
+    "telegram_sent": true
+  },
+  "NIFTY": {
+    "action": "BUY_PUT",
+    "time": "2026-12-21T09:43:59.376516+05:30",
+    "score": 11.0,
+    "option": "25600PE",
+    "timeframe": "5m",
+    "telegram_sent": true
   }
 }
