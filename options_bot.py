@@ -1,9 +1,10 @@
 """
-OptionMaster 360 - 100% FINAL CONFIRMED SIGNAL BOT (TP1/TP2/TP3 + Telegram Alerts)
+OptionMaster 360 - FINAL CONFIRMED SIGNAL BOT (TP1/TP2/TP3 + Points + Option Rs Estimate)
 Angel One SmartAPI + Telegram + State + Paper/Live Adapter
 Fixes: Rate Limit Guard, Telegram HTML-Safe, Confirm Signal, Target 1/2/3 Tracking,
 Market Hours Guard, Fresh Candle Guard, Bull/Bear Reasons Separation,
-Best Signal Per Symbol, Duplicate/Conflict Removal, Cooldown Per Symbol.
+Best Signal Per Symbol, Duplicate/Conflict Removal, Cooldown Per Symbol,
+Expected Spot Points + Estimated Option Premium (Rs) Entry/SL/T1/T2/T3.
 """
 import os
 import json
@@ -46,6 +47,9 @@ class Config:
     asian_start: str = "05:30"
     asian_end: str = "13:30"
     london_open: str = "13:30"
+    # Estimated ATM Option Premium & Delta for Rs. levels (when live NFO token LTP is not fetched)
+    est_atm_premium: float = 100.0
+    atm_delta: float = 0.50
 
 
 SYMBOLS = {
@@ -848,7 +852,7 @@ class FilterEngine:
         return bool(severe)
 
 
-# ================== SIGNAL & RISK (TP1/TP2/TP3) ==================
+# ================== SIGNAL & RISK (TP1/TP2/TP3 + PTS + OPTION RS) ==================
 @dataclass
 class TradeSignal:
     action: str
@@ -867,6 +871,17 @@ class TradeSignal:
     target1: float = 0.0
     target2: float = 0.0
     target3: float = 0.0
+    # Expected spot points
+    risk_pts: float = 0.0
+    t1_pts: float = 0.0
+    t2_pts: float = 0.0
+    t3_pts: float = 0.0
+    # Estimated ATM option premium in Rs (based on est_atm_premium & atm_delta)
+    opt_entry: float = 0.0
+    opt_sl: float = 0.0
+    opt_t1: float = 0.0
+    opt_t2: float = 0.0
+    opt_t3: float = 0.0
 
 
 class RiskManager:
@@ -896,14 +911,32 @@ class RiskManager:
             opt = "PE"
         else:
             return TradeSignal("WAIT", symbol, entry, 0, 0, score, reasons, timeframe=timeframe)
+
         strike = int((entry + self.strike_step / 2) // self.strike_step) * self.strike_step
         risk_amt = self.cfg.capital * (self.cfg.risk_per_trade_pct / 100.0)
         lots = max(1, int(risk_amt / max(risk, 1e-6)))
+
+        # Expected Spot Points
+        risk_pts = round(risk, 2)
+        t1_pts = round(1.0 * risk, 2)
+        t2_pts = round(2.0 * risk, 2)
+        t3_pts = round(3.0 * risk, 2)
+
+        # Estimated Option Premium (Rs) using ATM Delta ~0.50
+        est_entry = float(os.getenv("EST_ATM_PREMIUM", str(self.cfg.est_atm_premium)))
+        delta = self.cfg.atm_delta
+        opt_sl = max(1.0, round(est_entry - (risk_pts * delta), 1))
+        opt_t1 = round(est_entry + (t1_pts * delta), 1)
+        opt_t2 = round(est_entry + (t2_pts * delta), 1)
+        opt_t3 = round(est_entry + (t3_pts * delta), 1)
+
         return TradeSignal(
             action=action, symbol=symbol, entry=entry, stop_loss=sl, target=tp3,
             score=score, reasons=reasons, option_type=opt, strike=strike, lot_size=lots,
             timeframe=timeframe, partial_price=partial, breakeven_price=entry,
-            target1=tp1, target2=tp2, target3=tp3
+            target1=tp1, target2=tp2, target3=tp3,
+            risk_pts=risk_pts, t1_pts=t1_pts, t2_pts=t2_pts, t3_pts=t3_pts,
+            opt_entry=est_entry, opt_sl=opt_sl, opt_t1=opt_t1, opt_t2=opt_t2, opt_t3=opt_t3,
         )
 
 
@@ -1118,7 +1151,7 @@ class ConfluenceEngine:
             if gaps["gap_up"]:
                 bear += 1.0; bear_reasons.append("GapUp_Exhaustion")
             if gaps["gap_down"]:
-                bull += 1.0; bull_reasons.append("GapDown_Exhaustion")
+                bull += 1.0; bear_reasons.append("GapDown_Exhaustion")
 
         if crt_action == "BUY_CALL":
             bull += 1.5; bull_reasons.append("CRT_Bull_4H_5m")
@@ -1166,7 +1199,8 @@ class BrokerAdapter:
             print(
                 f"[PAPER ORDER] {sig.action} {sig.symbol} {sig.timeframe} "
                 f"{int(sig.strike)}{sig.option_type} | Entry={sig.entry:.2f} "
-                f"SL={sig.stop_loss:.2f} TP1={sig.target1:.2f} TP2={sig.target2:.2f} TP3={sig.target3:.2f} Lots={sig.lot_size}"
+                f"SL={sig.stop_loss:.2f} TP1={sig.target1:.2f} TP2={sig.target2:.2f} TP3={sig.target3:.2f} "
+                f"| EstOpt: ₹{sig.opt_entry:.0f} SL₹{sig.opt_sl:.0f} T1₹{sig.opt_t1:.0f} T2₹{sig.opt_t2:.0f} T3₹{sig.opt_t3:.0f}"
             )
             return True
         print("[LIVE ORDER] ScripMaster token mapping required before live auto-order.")
@@ -1361,13 +1395,18 @@ def main():
                     f"🚀 <b>{sym} {best.timeframe} CONFIRMED SIGNAL</b>\n"
                     f"Action: <b>{best.action}</b>\n"
                     f"Option: <b>{int(best.strike)} {best.option_type}</b>\n"
-                    f"Spot Entry: {best.entry:.2f}\n"
-                    f"Stop Loss: {best.stop_loss:.2f}\n"
-                    f"Target 1 (1R): {best.target1:.2f}\n"
-                    f"Target 2 (2R): {best.target2:.2f}\n"
-                    f"Target 3 (3R): {best.target3:.2f}\n"
-                    f"CRT: {crt}\n"
-                    f"Score: {best.score:.2f}\n"
+                    f"━━━━━━━━━━━━━━━━━━\n"
+                    f"<b>Spot Levels:</b>\n"
+                    f"Entry: {best.entry:.2f} | SL: {best.stop_loss:.2f} (-{best.risk_pts:.1f} pts)\n"
+                    f"T1 (1R): {best.target1:.2f} (+{best.t1_pts:.1f} pts)\n"
+                    f"T2 (2R): {best.target2:.2f} (+{best.t2_pts:.1f} pts)\n"
+                    f"T3 (3R): {best.target3:.2f} (+{best.t3_pts:.1f} pts)\n"
+                    f"━━━━━━━━━━━━━━━━━━\n"
+                    f"<b>Est. Option Premium (₹, ~0.50 Delta):</b>\n"
+                    f"Entry: ₹{best.opt_entry:.0f} | SL: ₹{best.opt_sl:.0f}\n"
+                    f"T1: ₹{best.opt_t1:.0f} | T2: ₹{best.opt_t2:.0f} | T3: ₹{best.opt_t3:.0f}\n"
+                    f"━━━━━━━━━━━━━━━━━━\n"
+                    f"CRT: {crt} | Score: {best.score:.2f}\n"
                     f"Reasons: {', '.join(best.reasons[:15])}\n"
                     f"Time: {datetime.now(IST).strftime('%d-%b %H:%M IST')}"
                 )
