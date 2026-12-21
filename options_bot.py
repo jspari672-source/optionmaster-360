@@ -98,6 +98,9 @@ def save_state(state: Dict):
 def symbol_cooldown_ok(state: Dict, sym: str, minutes: int) -> bool:
     """Same symbol par kisi bhi action ka alert cooldown ke andar block."""
     last = state.get(sym, {})
+    # Agar pichhli baar Telegram fail hua tha, to cooldown block na kare
+    if not last.get("telegram_sent", False):
+        return True
     ts = last.get("time")
     if not ts:
         return True
@@ -126,12 +129,23 @@ def send_telegram(msg: str) -> bool:
         return False
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     try:
+        # < > & escape karo taaki WMA_5<10<20_Bear se HTML error na aaye
+        safe_msg = msg.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        safe_msg = safe_msg.replace("&lt;b&gt;", "<b>").replace("&lt;/b&gt;", "</b>")
         r = requests.post(
             url,
-            data={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"},
+            data={"chat_id": chat_id, "text": safe_msg, "parse_mode": "HTML"},
             timeout=15,
         )
         print("[TELEGRAM]", r.status_code, r.text[:200])
+        if r.status_code == 400:
+            plain = msg.replace("<b>", "").replace("</b>", "")
+            r = requests.post(
+                url,
+                data={"chat_id": chat_id, "text": plain},
+                timeout=15,
+            )
+            print("[TELEGRAM-PLAIN]", r.status_code, r.text[:200])
         return r.ok
     except Exception as e:
         print("[ERROR] Telegram send failed:", e)
@@ -1316,6 +1330,7 @@ def main():
                     "score": round(best.score, 2),
                     "option": f"{int(best.strike)}{best.option_type}",
                     "timeframe": best.timeframe,
+                    "telegram_sent": sent,
                 }
                 broker.place_option_order(best)
                 record_paper_trade(state, best)
