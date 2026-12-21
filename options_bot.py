@@ -1,11 +1,13 @@
 """
-OptionMaster 360 - FINAL STABLE LIVE OPTIONS SCANNER BOT
+OptionMaster 360 - 100% FINAL CONFIRMED SIGNAL BOT (TP1/TP2/TP3 + Telegram Alerts)
 Angel One SmartAPI + Telegram + State + Paper/Live Adapter
-Fixes: Market Hours Guard, Fresh Candle Guard, Bull/Bear Reasons Separation,
+Fixes: Rate Limit Guard, Telegram HTML-Safe, Confirm Signal, Target 1/2/3 Tracking,
+Market Hours Guard, Fresh Candle Guard, Bull/Bear Reasons Separation,
 Best Signal Per Symbol, Duplicate/Conflict Removal, Cooldown Per Symbol.
 """
 import os
 import json
+import time
 import numpy as np
 import pandas as pd
 import requests
@@ -96,9 +98,7 @@ def save_state(state: Dict):
 
 
 def symbol_cooldown_ok(state: Dict, sym: str, minutes: int) -> bool:
-    """Same symbol par kisi bhi action ka alert cooldown ke andar block."""
     last = state.get(sym, {})
-    # Agar pichhli baar Telegram fail hua tha, to cooldown block na kare
     if not last.get("telegram_sent", False):
         return True
     ts = last.get("time")
@@ -129,7 +129,6 @@ def send_telegram(msg: str) -> bool:
         return False
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     try:
-        # < > & escape karo taaki WMA_5<10<20_Bear se HTML error na aaye
         safe_msg = msg.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         safe_msg = safe_msg.replace("&lt;b&gt;", "<b>").replace("&lt;/b&gt;", "</b>")
         r = requests.post(
@@ -187,28 +186,36 @@ def fetch_candles(obj, token: str, interval: str = "FIFTEEN_MINUTE", days: int =
         "fromdate": from_dt.strftime("%Y-%m-%d %H:%M"),
         "todate": now_ist.strftime("%Y-%m-%d %H:%M"),
     }
-    try:
-        res = obj.getCandleData(params)
-        if not res.get("status") or not res.get("data"):
-            print("[WARN] No candle data:", res)
-            return None
-        raw = pd.DataFrame(res["data"])
-        if raw.shape[1] < 6:
-            return None
-        raw = raw.iloc[:, :6]
-        raw.columns = ["timestamp", "open", "high", "low", "close", "volume"]
-        raw["timestamp"] = pd.to_datetime(raw["timestamp"], utc=True)
-        df = raw.set_index("timestamp").sort_index()
-        for c in ["open", "high", "low", "close", "volume"]:
-            df[c] = pd.to_numeric(df[c], errors="coerce")
-        df.dropna(inplace=True)
-        # Index volume 0 aata hai -> VWAP/Volume break na ho
-        if df["volume"].fillna(0).sum() <= 0:
-            df["volume"] = 1.0
-        return df
-    except Exception as e:
-        print("[ERROR] fetch_candles:", e)
-        return None
+    # Rate limit se bachne ke liye 1.2 second delay
+    time.sleep(1.2)
+
+    for attempt in range(3):
+        try:
+            res = obj.getCandleData(params)
+            if not res.get("status") or not res.get("data"):
+                print("[WARN] No candle data:", res)
+                return None
+            raw = pd.DataFrame(res["data"])
+            if raw.shape[1] < 6:
+                return None
+            raw = raw.iloc[:, :6]
+            raw.columns = ["timestamp", "open", "high", "low", "close", "volume"]
+            raw["timestamp"] = pd.to_datetime(raw["timestamp"], utc=True)
+            df = raw.set_index("timestamp").sort_index()
+            for c in ["open", "high", "low", "close", "volume"]:
+                df[c] = pd.to_numeric(df[c], errors="coerce")
+            df.dropna(inplace=True)
+            if df["volume"].fillna(0).sum() <= 0:
+                df["volume"] = 1.0
+            return df
+        except Exception as e:
+            err = str(e)
+            print(f"[ERROR] fetch_candles (Try {attempt+1}):", err)
+            if "exceeding access rate" in err or "AB1021" in err:
+                time.sleep(5)
+            else:
+                return None
+    return None
 
 
 def resample_4h(df_1h: pd.DataFrame) -> Optional[pd.DataFrame]:
@@ -350,11 +357,9 @@ class CandlestickDetector:
         po, ph, pl, pc = c1["open"], c1["high"], c1["low"], c1["close"]
         rng, body = self.rng(h, l), self.body(o, c)
         upper, lower = h - max(o, c), min(o, c) - l
-
         prior_up = len(df) >= 7 and df["close"].iloc[-2] > df["close"].iloc[-6]
         prior_down = len(df) >= 7 and df["close"].iloc[-2] < df["close"].iloc[-6]
 
-        # Doji family (exclusive)
         is_doji = body <= 0.1 * rng
         if is_doji:
             if lower >= 0.5 * rng and upper <= 0.15 * rng:
@@ -368,19 +373,13 @@ class CandlestickDetector:
                 bull.append("Standard_Doji_Wait")
                 bear.append("Standard_Doji_Wait")
 
-        # Spinning top (exclusive)
         if not is_doji and body <= 0.3 * rng and upper > 0.25 * rng and lower > 0.25 * rng:
             bull.append("Spinning_Top_Wait")
             bear.append("Spinning_Top_Wait")
 
-        # Marubozu
         if body >= 0.9 * rng:
-            if c > o:
-                bull.append("Bullish_Marubozu")
-            else:
-                bear.append("Bearish_Marubozu")
+            (bull if c > o else bear).append("Marubozu")
 
-        # Pinbar / Hammer / Hanging Man / Shooting Star / Inverted Hammer (exclusive)
         if (not is_doji) and body <= 0.35 * rng:
             if lower >= 0.5 * rng and upper <= 0.2 * rng:
                 if prior_up:
@@ -397,25 +396,21 @@ class CandlestickDetector:
                 else:
                     bear.append("Bearish_Pinbar")
 
-        # Engulfing
         if pc < po and c > o and c >= po and o <= pc and body > self.body(po, pc):
             bull.append("Bullish_Engulfing")
         if pc > po and c < o and c <= po and o >= pc and body > self.body(po, pc):
             bear.append("Bearish_Engulfing")
 
-        # Harami
         if pc < po and c > o and c < po and o > pc and body < self.body(po, pc):
             bull.append("Bullish_Harami")
         if pc > po and c < o and c > po and o < pc and body < self.body(po, pc):
             bear.append("Bearish_Harami")
 
-        # Piercing / Dark Cloud
         if pc < po and c > o and o < pc and c > (po + pc) / 2 and c < po:
             bull.append("Piercing_Line")
         if pc > po and c < o and o > pc and c < (po + pc) / 2 and c > po:
             bear.append("Dark_Cloud_Cover")
 
-        # Morning / Evening Star
         if len(df) >= 4:
             a, b, c3 = df.iloc[-3], df.iloc[-2], df.iloc[-1]
             ba, bb, bc = self.body(a["open"], a["close"]), self.body(b["open"], b["close"]), self.body(c3["open"], c3["close"])
@@ -426,7 +421,6 @@ class CandlestickDetector:
                 if c3["close"] < (a["open"] + a["close"]) / 2 and b["high"] >= a["high"] * 0.999:
                     bear.append("Evening_Star")
 
-        # 3 Soldiers / Crows
         if len(df) >= 3:
             last3 = df.iloc[-3:]
             if all(last3["close"] > last3["open"]) and last3["close"].is_monotonic_increasing:
@@ -434,7 +428,6 @@ class CandlestickDetector:
             if all(last3["close"] < last3["open"]) and last3["close"].is_monotonic_decreasing:
                 bear.append("Three_Black_Crows")
 
-        # 3 Inside / Outside
         if len(df) >= 4:
             a, b, c3 = df.iloc[-3], df.iloc[-2], df.iloc[-1]
             ba, bb = self.body(a["open"], a["close"]), self.body(b["open"], b["close"])
@@ -447,7 +440,6 @@ class CandlestickDetector:
             if a["close"] > a["open"] and b["close"] < b["open"] and b["close"] <= a["open"] and b["open"] >= a["close"] and c3["close"] < b["close"]:
                 bear.append("Three_Outside_Down")
 
-        # Kicker / Tweezer
         if pc < po and o > po and c > o:
             bull.append("Bullish_Kicker")
         if pc > po and o < po and c < o:
@@ -457,7 +449,6 @@ class CandlestickDetector:
         if abs(h - ph) <= 0.05 * rng and pc > po and c < o:
             bear.append("Tweezer_Top")
 
-        # Abandoned Baby
         if len(df) >= 4:
             a, b, c3 = df.iloc[-3], df.iloc[-2], df.iloc[-1]
             br = self.rng(b["high"], b["low"])
@@ -857,7 +848,7 @@ class FilterEngine:
         return bool(severe)
 
 
-# ================== SIGNAL & RISK ==================
+# ================== SIGNAL & RISK (TP1/TP2/TP3) ==================
 @dataclass
 class TradeSignal:
     action: str
@@ -873,6 +864,9 @@ class TradeSignal:
     timeframe: str = ""
     partial_price: float = 0.0
     breakeven_price: float = 0.0
+    target1: float = 0.0
+    target2: float = 0.0
+    target3: float = 0.0
 
 
 class RiskManager:
@@ -887,14 +881,18 @@ class RiskManager:
         if action == "BUY_CALL":
             sl = entry - max(1.2 * atr, 0.004 * entry)
             risk = max(entry - sl, 1e-6)
-            tp = entry + self.cfg.rr_target * risk
-            partial = entry + self.cfg.partial_at_r * risk
+            tp1 = entry + 1.0 * risk
+            tp2 = entry + 2.0 * risk
+            tp3 = entry + 3.0 * risk
+            partial = tp1
             opt = "CE"
         elif action == "BUY_PUT":
             sl = entry + max(1.2 * atr, 0.004 * entry)
             risk = max(sl - entry, 1e-6)
-            tp = entry - self.cfg.rr_target * risk
-            partial = entry - self.cfg.partial_at_r * risk
+            tp1 = entry - 1.0 * risk
+            tp2 = entry - 2.0 * risk
+            tp3 = entry - 3.0 * risk
+            partial = tp1
             opt = "PE"
         else:
             return TradeSignal("WAIT", symbol, entry, 0, 0, score, reasons, timeframe=timeframe)
@@ -902,8 +900,10 @@ class RiskManager:
         risk_amt = self.cfg.capital * (self.cfg.risk_per_trade_pct / 100.0)
         lots = max(1, int(risk_amt / max(risk, 1e-6)))
         return TradeSignal(
-            action, symbol, entry, sl, tp, score, reasons, opt, strike, lots,
-            timeframe, partial, entry
+            action=action, symbol=symbol, entry=entry, stop_loss=sl, target=tp3,
+            score=score, reasons=reasons, option_type=opt, strike=strike, lot_size=lots,
+            timeframe=timeframe, partial_price=partial, breakeven_price=entry,
+            target1=tp1, target2=tp2, target3=tp3
         )
 
 
@@ -926,27 +926,24 @@ class ConfluenceEngine:
         bull, bear = 0.0, 0.0
         bull_reasons, bear_reasons, neutral_reasons = [], [], []
 
-        # EMA
         if c["ema9"] > c["ema15"]:
-            bull += 1.5; bull_reasons.append("EMA9>15_Bull")
+            bull += 1.5; bull_reasons.append("EMA9_Above_15_Bull")
         else:
-            bear += 1.5; bear_reasons.append("EMA9<15_Bear")
+            bear += 1.5; bear_reasons.append("EMA9_Below_15_Bear")
         if c["ema10"] > c["ema21"] and c["close"] > c["ema21"]:
-            bull += 1.0; bull_reasons.append("EMA10>21_Bull")
+            bull += 1.0; bull_reasons.append("EMA10_Above_21_Bull")
         if c["ema10"] < c["ema21"] and c["close"] < c["ema21"]:
-            bear += 1.0; bear_reasons.append("EMA10<21_Bear")
+            bear += 1.0; bear_reasons.append("EMA10_Below_21_Bear")
 
-        # WMA/SMA
         if c["wma5"] > c["wma10"] > c["wma20"]:
-            bull += 1.0; bull_reasons.append("WMA_5>10>20_Bull")
+            bull += 1.0; bull_reasons.append("WMA_5_10_20_Bull")
         elif c["wma5"] < c["wma10"] < c["wma20"]:
-            bear += 1.0; bear_reasons.append("WMA_5<10<20_Bear")
+            bear += 1.0; bear_reasons.append("WMA_5_10_20_Bear")
         if c["close"] > c["sma20"]:
             bull += 0.5; bull_reasons.append("Above_SMA20")
         else:
             bear += 0.5; bear_reasons.append("Below_SMA20")
 
-        # VWAP
         if c["close"] > c["vwap"]:
             bull += 1.0; bull_reasons.append("Above_VWAP")
         else:
@@ -956,7 +953,6 @@ class ConfluenceEngine:
         if c["low"] <= c["vwap"] <= c["high"] and c["close"] < c["vwap"]:
             bear += 1.0; bear_reasons.append("VWAP_Bear_Rejection")
 
-        # Volume Profile
         vp = Indicators.volume_profile(df)
         if c["close"] > vp["vah"]:
             bull += 1.0; bull_reasons.append("Above_VAH")
@@ -967,7 +963,6 @@ class ConfluenceEngine:
         else:
             bear += 0.5; bear_reasons.append("Below_POC")
 
-        # RSI
         if 50 < c["rsi"] < 70:
             bull += 1.0; bull_reasons.append("RSI_Bull_Zone")
         elif 30 < c["rsi"] < 50:
@@ -986,7 +981,6 @@ class ConfluenceEngine:
         if rs:
             bear += 1.0; bear_reasons.append("RSI_Bear_Divergence")
 
-        # Volume
         volma = max(_sf(c["vol_ma"]), 1e-9)
         real_vol = df["volume"].sum() > len(df) * 1.5
         if real_vol:
@@ -1014,7 +1008,6 @@ class ConfluenceEngine:
                 elif min(c["open"], c["close"]) - c["low"] > 0.5 * rng:
                     bull += 0.5; bull_reasons.append("Selling_Climax")
 
-        # Candlesticks (Wait patterns neutral)
         cb_raw, cs_raw = self.candle.detect(df)
         wait_items = [x for x in cb_raw + cs_raw if "Wait" in x]
         cb = [x for x in cb_raw if "Wait" not in x]
@@ -1026,7 +1019,6 @@ class ConfluenceEngine:
         if wait_items:
             neutral_reasons.append("Indecision_Candle")
 
-        # SMC
         ms = self.smc.market_structure(df)
         if ms["bos_bull"]:
             bull += 2.0; bull_reasons.append("BOS_Bull")
@@ -1081,7 +1073,6 @@ class ConfluenceEngine:
         if jud["judas_bear"]:
             bear += 2.0; bear_reasons.append("Judas_Bear_Sweep")
 
-        # Chart Patterns
         pat = self.patterns.detect(df)
         bull_pat = any([pat["double_bottom"], pat["inv_head_shoulders"], pat["falling_wedge"], pat["bull_flag"], pat["cup_handle"], pat["bull_scallop"]])
         bear_pat = any([pat["double_top"], pat["head_shoulders"], pat["rising_wedge"], pat["bear_flag"]])
@@ -1104,7 +1095,6 @@ class ConfluenceEngine:
             else:
                 neutral_reasons.append("Triangle_Neutral")
 
-        # Advanced Patterns
         adv = AdvancedPatterns.detect(df)
         adv_bull = any([adv["triple_bottom"], adv["three_drives_bull"], adv["hookah_breakout"], adv["trendline_break_bull"], adv["pennant"]])
         adv_bear = any([adv["triple_top"], adv["three_drives_bear"], adv["inv_flag_pole"], adv["desc_triangle"], adv["trendline_break_bear"]])
@@ -1118,7 +1108,6 @@ class ConfluenceEngine:
             else:
                 bear += 0.75; bear_reasons.append("AdvBearPattern_Mixed")
 
-        # Gaps
         gaps = GapDetector.detect(df)
         if gaps["gap_and_go"] or gaps["breakaway_gap"]:
             if gaps["gap_up"]:
@@ -1131,25 +1120,21 @@ class ConfluenceEngine:
             if gaps["gap_down"]:
                 bull += 1.0; bull_reasons.append("GapDown_Exhaustion")
 
-        # CRT
         if crt_action == "BUY_CALL":
             bull += 1.5; bull_reasons.append("CRT_Bull_4H_5m")
         elif crt_action == "BUY_PUT":
             bear += 1.5; bear_reasons.append("CRT_Bear_4H_5m")
 
-        # Fakeout penalty
         fake = self.filters.is_fakeout(df)
         if fake["fake_bull"]:
             bull *= 0.5; bear_reasons.append("Fakeout_Bull_Filter")
         if fake["fake_bear"]:
             bear *= 0.5; bull_reasons.append("Fakeout_Bear_Filter")
 
-        # Dedupe
         bull_reasons = list(dict.fromkeys(bull_reasons))
         bear_reasons = list(dict.fromkeys(bear_reasons))
         neutral_reasons = list(dict.fromkeys(neutral_reasons))
 
-        # Severe WAIT filter
         if self.filters.wait_condition(df):
             all_reasons = bull_reasons + bear_reasons + neutral_reasons + ["WAIT_Filter"]
             return TradeSignal("WAIT", symbol, float(c["close"]), 0, 0, max(bull, bear), all_reasons, timeframe=timeframe)
@@ -1181,7 +1166,7 @@ class BrokerAdapter:
             print(
                 f"[PAPER ORDER] {sig.action} {sig.symbol} {sig.timeframe} "
                 f"{int(sig.strike)}{sig.option_type} | Entry={sig.entry:.2f} "
-                f"SL={sig.stop_loss:.2f} TP={sig.target:.2f} Lots={sig.lot_size}"
+                f"SL={sig.stop_loss:.2f} TP1={sig.target1:.2f} TP2={sig.target2:.2f} TP3={sig.target3:.2f} Lots={sig.lot_size}"
             )
             return True
         print("[LIVE ORDER] ScripMaster token mapping required before live auto-order.")
@@ -1198,12 +1183,18 @@ def record_paper_trade(state: Dict, sig: TradeSignal):
         "option": f"{int(sig.strike)}{sig.option_type}",
         "entry": round(sig.entry, 2),
         "sl": round(sig.stop_loss, 2),
-        "tp": round(sig.target, 2),
+        "tp": round(sig.target3, 2),
+        "tp1": round(sig.target1, 2),
+        "tp2": round(sig.target2, 2),
+        "tp3": round(sig.target3, 2),
         "partial": round(sig.partial_price, 2),
         "score": round(sig.score, 2),
         "reasons": sig.reasons[:15],
         "lots": sig.lot_size,
         "status": "OPEN",
+        "tp1_hit": False,
+        "tp2_hit": False,
+        "tp3_hit": False,
     })
     state["paper_trades"] = trades[-100:]
 
@@ -1211,33 +1202,89 @@ def record_paper_trade(state: Dict, sig: TradeSignal):
 def manage_paper_trades(state: Dict, current_prices: Dict[str, float]):
     trades = state.get("paper_trades", [])
     for t in trades:
-        if t.get("status") != "OPEN":
+        if t.get("status") in ("TP3_HIT", "SL_HIT"):
             continue
         px = current_prices.get(t["symbol"])
         if not px:
             continue
-        entry, sl, tp = t["entry"], t["sl"], t["tp"]
+        entry, sl = t["entry"], t["sl"]
+        tp1, tp2, tp3 = t.get("tp1", t.get("partial", 0)), t.get("tp2", 0), t.get("tp3", t.get("tp", 0))
         risk = abs(entry - sl)
         if risk <= 0:
             continue
+
         if t["action"] == "BUY_CALL":
-            if px >= entry + risk and not t.get("partial_done"):
-                t["partial_done"] = True
+            if not t.get("tp1_hit") and px >= tp1:
+                t["tp1_hit"] = True
                 t["sl"] = entry
-                t["status"] = "PARTIAL_BE"
-            if px >= tp:
-                t["status"] = "TP_HIT"
-            elif px <= t["sl"]:
+                t["status"] = "TP1_HIT"
+                msg = (
+                    f"✅ <b>TARGET 1 HIT (1R)</b>\n"
+                    f"Symbol: {t['symbol']} {t['timeframe']}\n"
+                    f"Option: {t['option']}\n"
+                    f"Spot Price: {px:.2f} (TP1: {tp1:.2f})\n"
+                    f"SL moved to Breakeven: {entry:.2f}"
+                )
+                send_telegram(msg)
+            if t.get("tp1_hit") and not t.get("tp2_hit") and px >= tp2:
+                t["tp2_hit"] = True
+                t["status"] = "TP2_HIT"
+                msg = (
+                    f"✅✅ <b>TARGET 2 HIT (2R)</b>\n"
+                    f"Symbol: {t['symbol']} {t['timeframe']}\n"
+                    f"Option: {t['option']}\n"
+                    f"Spot Price: {px:.2f} (TP2: {tp2:.2f})"
+                )
+                send_telegram(msg)
+            if t.get("tp2_hit") and not t.get("tp3_hit") and px >= tp3:
+                t["tp3_hit"] = True
+                t["status"] = "TP3_HIT"
+                msg = (
+                    f"🏆 <b>TARGET 3 HIT (3R - FULL TARGET)</b>\n"
+                    f"Symbol: {t['symbol']} {t['timeframe']}\n"
+                    f"Option: {t['option']}\n"
+                    f"Spot Price: {px:.2f} (TP3: {tp3:.2f})"
+                )
+                send_telegram(msg)
+            elif px <= t["sl"] and t.get("status") == "OPEN":
                 t["status"] = "SL_HIT"
+                send_telegram(f"❌ <b>STOP LOSS HIT</b>\n{t['symbol']} {t['option']} @ {px:.2f}")
         else:
-            if px <= entry - risk and not t.get("partial_done"):
-                t["partial_done"] = True
+            if not t.get("tp1_hit") and px <= tp1:
+                t["tp1_hit"] = True
                 t["sl"] = entry
-                t["status"] = "PARTIAL_BE"
-            if px <= tp:
-                t["status"] = "TP_HIT"
-            elif px >= t["sl"]:
+                t["status"] = "TP1_HIT"
+                msg = (
+                    f"✅ <b>TARGET 1 HIT (1R)</b>\n"
+                    f"Symbol: {t['symbol']} {t['timeframe']}\n"
+                    f"Option: {t['option']}\n"
+                    f"Spot Price: {px:.2f} (TP1: {tp1:.2f})\n"
+                    f"SL moved to Breakeven: {entry:.2f}"
+                )
+                send_telegram(msg)
+            if t.get("tp1_hit") and not t.get("tp2_hit") and px <= tp2:
+                t["tp2_hit"] = True
+                t["status"] = "TP2_HIT"
+                msg = (
+                    f"✅✅ <b>TARGET 2 HIT (2R)</b>\n"
+                    f"Symbol: {t['symbol']} {t['timeframe']}\n"
+                    f"Option: {t['option']}\n"
+                    f"Spot Price: {px:.2f} (TP2: {tp2:.2f})"
+                )
+                send_telegram(msg)
+            if t.get("tp2_hit") and not t.get("tp3_hit") and px <= tp3:
+                t["tp3_hit"] = True
+                t["status"] = "TP3_HIT"
+                msg = (
+                    f"🏆 <b>TARGET 3 HIT (3R - FULL TARGET)</b>\n"
+                    f"Symbol: {t['symbol']} {t['timeframe']}\n"
+                    f"Option: {t['option']}\n"
+                    f"Spot Price: {px:.2f} (TP3: {tp3:.2f})"
+                )
+                send_telegram(msg)
+            elif px >= t["sl"] and t.get("status") == "OPEN":
                 t["status"] = "SL_HIT"
+                send_telegram(f"❌ <b>STOP LOSS HIT</b>\n{t['symbol']} {t['option']} @ {px:.2f}")
 
 
 # ================== MAIN ==================
@@ -1290,7 +1337,8 @@ def main():
 
             print(
                 f"{sym} {tf} -> {sig.action} | Score={sig.score:.2f} | "
-                f"Entry={sig.entry:.2f} SL={sig.stop_loss:.2f} TP={sig.target:.2f}"
+                f"Entry={sig.entry:.2f} SL={sig.stop_loss:.2f} "
+                f"TP1={sig.target1:.2f} TP2={sig.target2:.2f} TP3={sig.target3:.2f}"
             )
             if sig.reasons:
                 print("Reasons:", ", ".join(sig.reasons[:15]))
@@ -1300,7 +1348,6 @@ def main():
             else:
                 print(f"[NO ALERT] {sym} {tf} action={sig.action}")
 
-        # Best single signal per symbol
         if candidates:
             best = max(candidates, key=lambda s: s.score)
             key = best.symbol
@@ -1311,13 +1358,14 @@ def main():
                 print(f"[COOLDOWN] {key} skipped for {cfg.cooldown_minutes} min")
             else:
                 msg = (
-                    f"🚀 <b>{sym} {best.timeframe} SIGNAL</b>\n"
+                    f"🚀 <b>{sym} {best.timeframe} CONFIRMED SIGNAL</b>\n"
                     f"Action: <b>{best.action}</b>\n"
                     f"Option: <b>{int(best.strike)} {best.option_type}</b>\n"
                     f"Spot Entry: {best.entry:.2f}\n"
                     f"Stop Loss: {best.stop_loss:.2f}\n"
-                    f"Target (1:{cfg.rr_target:.0f} RR): {best.target:.2f}\n"
-                    f"Partial (1R): {best.partial_price:.2f}\n"
+                    f"Target 1 (1R): {best.target1:.2f}\n"
+                    f"Target 2 (2R): {best.target2:.2f}\n"
+                    f"Target 3 (3R): {best.target3:.2f}\n"
                     f"CRT: {crt}\n"
                     f"Score: {best.score:.2f}\n"
                     f"Reasons: {', '.join(best.reasons[:15])}\n"
