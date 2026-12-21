@@ -4,7 +4,7 @@
   "sent_signals": {
     "SENSEX_CE_10_1": "10:40:29"
   },
-  "last_run": "2026-12-21T09:29:50.392806+05:30",
+  "last_run": "2026-12-21T09:37:39.062067+05:30",
   "NIFTY_5m": {
     "action": "BUY_PUT",
     "time": "2026-12-21T01:16:47.425882+05:30",
@@ -19,7 +19,7 @@
       "action": "BUY_PUT",
       "option": "25750PE",
       "entry": 25728.55,
-      "sl": 25831.46,
+      "sl": 25728.55,
       "tp": 25419.81,
       "partial": 25625.64,
       "score": 6.5,
@@ -37,7 +37,8 @@
         "BullScore=3.5,BearScore=6.5"
       ],
       "lots": 9,
-      "status": "OPEN"
+      "status": "PARTIAL_BE",
+      "partial_done": true
     },
     {
       "time": "2026-12-21T01:16:50.327295+05:30",
