@@ -4,7 +4,7 @@
   "sent_signals": {
     "SENSEX_CE_10_1": "10:40:29"
   },
-  "last_run": "2026-12-21T10:41:51.957295+05:30",
+  "last_run": "2026-12-21T15:31:12.206653+05:30",
   "NIFTY_5m": {
     "action": "BUY_PUT",
     "time": "2026-12-21T01:16:47.425882+05:30",
@@ -103,7 +103,7 @@
       "action": "BUY_PUT",
       "option": "63300PE",
       "entry": 63348.8,
-      "sl": 63602.2,
+      "sl": 63348.8,
       "tp": 62588.61,
       "partial": 63095.4,
       "score": 7.75,
@@ -121,7 +121,8 @@
         "Bull=2.0 Bear=7.8"
       ],
       "lots": 3,
-      "status": "OPEN"
+      "status": "TP1_HIT",
+      "tp1_hit": true
     },
     {
       "time": "2026-12-21T09:43:59.376554+05:30",
@@ -163,7 +164,7 @@
       "action": "BUY_PUT",
       "option": "63300PE",
       "entry": 63257.7,
-      "sl": 63510.73,
+      "sl": 63257.7,
       "tp": 62498.61,
       "tp1": 63004.67,
       "tp2": 62751.64,
@@ -184,8 +185,8 @@
         "Bull=6.0 Bear=11.5"
       ],
       "lots": 3,
-      "status": "OPEN",
-      "tp1_hit": false,
+      "status": "TP1_HIT",
+      "tp1_hit": true,
       "tp2_hit": false,
       "tp3_hit": false
     },
@@ -196,7 +197,7 @@
       "action": "BUY_PUT",
       "option": "63200PE",
       "entry": 63243.4,
-      "sl": 63496.37,
+      "sl": 63243.4,
       "tp": 62484.48,
       "tp1": 62990.43,
       "tp2": 62737.45,
@@ -216,8 +217,8 @@
         "Bull=4.0 Bear=8.2"
       ],
       "lots": 3,
-      "status": "OPEN",
-      "tp1_hit": false,
+      "status": "TP1_HIT",
+      "tp1_hit": true,
       "tp2_hit": false,
       "tp3_hit": false
     },
@@ -261,7 +262,7 @@
       "action": "BUY_PUT",
       "option": "63200PE",
       "entry": 63234.15,
-      "sl": 63413.09,
+      "sl": 63234.15,
       "tp": 62697.34,
       "tp1": 63055.21,
       "tp2": 62876.28,
@@ -283,6 +284,36 @@
         "Bull=1.2 Bear=11.0"
       ],
       "lots": 5,
+      "status": "TP1_HIT",
+      "tp1_hit": true,
+      "tp2_hit": false,
+      "tp3_hit": false
+    },
+    {
+      "time": "2026-12-21T15:30:18.161002+05:30",
+      "symbol": "NIFTY",
+      "timeframe": "5m",
+      "action": "BUY_CALL",
+      "option": "25550CE",
+      "entry": 25553.7,
+      "sl": 25532.72,
+      "tp": 25616.63,
+      "tp1": 25574.68,
+      "tp2": 25595.65,
+      "tp3": 25616.63,
+      "partial": 25574.68,
+      "score": 9.75,
+      "reasons": [
+        "Morning_Star",
+        "Three_Inside_Up",
+        "Equal_Lows",
+        "London_Bull_Sweep",
+        "Discount_Zone",
+        "Bull_ChartPattern_Mixed",
+        "CRT_Bull_4H_5m",
+        "Bull=9.8 Bear=7.5"
+      ],
+      "lots": 47,
       "status": "OPEN",
       "tp1_hit": false,
       "tp2_hit": false,
@@ -310,11 +341,11 @@
     "telegram_sent": true
   },
   "NIFTY": {
-    "action": "BUY_PUT",
-    "time": "2026-12-21T10:41:15.193146+05:30",
-    "score": 10.0,
-    "option": "25600PE",
-    "timeframe": "15m",
+    "action": "BUY_CALL",
+    "time": "2026-12-21T15:30:18.160936+05:30",
+    "score": 9.75,
+    "option": "25550CE",
+    "timeframe": "5m",
     "telegram_sent": true
   }
 }
