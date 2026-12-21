@@ -1,10 +1,10 @@
 """
-OptionMaster 360 - FINAL CONFIRMED SIGNAL BOT (TP1/TP2/TP3 + Points + Option Rs Estimate)
+OptionMaster 360 - FINAL CONFIRMED SIGNAL BOT (Simple Option Rs. Format + TP1/TP2/TP3)
 Angel One SmartAPI + Telegram + State + Paper/Live Adapter
 Fixes: Rate Limit Guard, Telegram HTML-Safe, Confirm Signal, Target 1/2/3 Tracking,
 Market Hours Guard, Fresh Candle Guard, Bull/Bear Reasons Separation,
 Best Signal Per Symbol, Duplicate/Conflict Removal, Cooldown Per Symbol,
-Expected Spot Points + Estimated Option Premium (Rs) Entry/SL/T1/T2/T3.
+Tight Intraday ATR SL + Simple Estimated Option Premium (Rs) Entry/SL/T1/T2/T3.
 """
 import os
 import json
@@ -135,6 +135,7 @@ def send_telegram(msg: str) -> bool:
     try:
         safe_msg = msg.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         safe_msg = safe_msg.replace("&lt;b&gt;", "<b>").replace("&lt;/b&gt;", "</b>")
+        safe_msg = safe_msg.replace("&lt;i&gt;", "<i>").replace("&lt;/i&gt;", "</i>")
         r = requests.post(
             url,
             data={"chat_id": chat_id, "text": safe_msg, "parse_mode": "HTML"},
@@ -142,7 +143,7 @@ def send_telegram(msg: str) -> bool:
         )
         print("[TELEGRAM]", r.status_code, r.text[:200])
         if r.status_code == 400:
-            plain = msg.replace("<b>", "").replace("</b>", "")
+            plain = msg.replace("<b>", "").replace("</b>", "").replace("<i>", "").replace("</i>", "")
             r = requests.post(
                 url,
                 data={"chat_id": chat_id, "text": plain},
@@ -852,7 +853,7 @@ class FilterEngine:
         return bool(severe)
 
 
-# ================== SIGNAL & RISK (TP1/TP2/TP3 + PTS + OPTION RS) ==================
+# ================== SIGNAL & RISK (TP1/TP2/TP3 + SIMPLE RS) ==================
 @dataclass
 class TradeSignal:
     action: str
@@ -871,12 +872,10 @@ class TradeSignal:
     target1: float = 0.0
     target2: float = 0.0
     target3: float = 0.0
-    # Expected spot points
     risk_pts: float = 0.0
     t1_pts: float = 0.0
     t2_pts: float = 0.0
     t3_pts: float = 0.0
-    # Estimated ATM option premium in Rs (based on est_atm_premium & atm_delta)
     opt_entry: float = 0.0
     opt_sl: float = 0.0
     opt_t1: float = 0.0
@@ -894,7 +893,7 @@ class RiskManager:
         atr = max(_sf(c["atr"]), 1e-6)
         entry = float(c["close"])
         if action == "BUY_CALL":
-            sl = entry - max(1.2 * atr, 0.004 * entry)
+            sl = entry - (1.2 * atr)
             risk = max(entry - sl, 1e-6)
             tp1 = entry + 1.0 * risk
             tp2 = entry + 2.0 * risk
@@ -902,7 +901,7 @@ class RiskManager:
             partial = tp1
             opt = "CE"
         elif action == "BUY_PUT":
-            sl = entry + max(1.2 * atr, 0.004 * entry)
+            sl = entry + (1.2 * atr)
             risk = max(sl - entry, 1e-6)
             tp1 = entry - 1.0 * risk
             tp2 = entry - 2.0 * risk
@@ -922,13 +921,14 @@ class RiskManager:
         t2_pts = round(2.0 * risk, 2)
         t3_pts = round(3.0 * risk, 2)
 
-        # Estimated Option Premium (Rs) using ATM Delta ~0.50
+        # Simple Rs. Option Premium (ATM Delta ~0.50 estimate, capped ₹10–₹35 risk)
         est_entry = float(os.getenv("EST_ATM_PREMIUM", str(self.cfg.est_atm_premium)))
         delta = self.cfg.atm_delta
-        opt_sl = max(1.0, round(est_entry - (risk_pts * delta), 1))
-        opt_t1 = round(est_entry + (t1_pts * delta), 1)
-        opt_t2 = round(est_entry + (t2_pts * delta), 1)
-        opt_t3 = round(est_entry + (t3_pts * delta), 1)
+        prem_risk = min(35.0, max(10.0, round(risk_pts * delta, 1)))
+        opt_sl = round(est_entry - prem_risk, 1)
+        opt_t1 = round(est_entry + (prem_risk * 1.0), 1)
+        opt_t2 = round(est_entry + (prem_risk * 2.0), 1)
+        opt_t3 = round(est_entry + (prem_risk * 3.0), 1)
 
         return TradeSignal(
             action=action, symbol=symbol, entry=entry, stop_loss=sl, target=tp3,
@@ -1198,9 +1198,8 @@ class BrokerAdapter:
         if not self.live:
             print(
                 f"[PAPER ORDER] {sig.action} {sig.symbol} {sig.timeframe} "
-                f"{int(sig.strike)}{sig.option_type} | Entry={sig.entry:.2f} "
-                f"SL={sig.stop_loss:.2f} TP1={sig.target1:.2f} TP2={sig.target2:.2f} TP3={sig.target3:.2f} "
-                f"| EstOpt: ₹{sig.opt_entry:.0f} SL₹{sig.opt_sl:.0f} T1₹{sig.opt_t1:.0f} T2₹{sig.opt_t2:.0f} T3₹{sig.opt_t3:.0f}"
+                f"{int(sig.strike)}{sig.option_type} | EstOpt: ₹{sig.opt_entry:.0f} "
+                f"SL₹{sig.opt_sl:.0f} T1₹{sig.opt_t1:.0f} T2₹{sig.opt_t2:.0f} T3₹{sig.opt_t3:.0f}"
             )
             return True
         print("[LIVE ORDER] ScripMaster token mapping required before live auto-order.")
@@ -1254,35 +1253,23 @@ def manage_paper_trades(state: Dict, current_prices: Dict[str, float]):
                 t["status"] = "TP1_HIT"
                 msg = (
                     f"✅ <b>TARGET 1 HIT (1R)</b>\n"
-                    f"Symbol: {t['symbol']} {t['timeframe']}\n"
-                    f"Option: {t['option']}\n"
-                    f"Spot Price: {px:.2f} (TP1: {tp1:.2f})\n"
-                    f"SL moved to Breakeven: {entry:.2f}"
+                    f"Option: {t['symbol']} {t['option']}\n"
+                    f"SL moved to Entry (Breakeven)"
                 )
                 send_telegram(msg)
             if t.get("tp1_hit") and not t.get("tp2_hit") and px >= tp2:
                 t["tp2_hit"] = True
                 t["status"] = "TP2_HIT"
-                msg = (
-                    f"✅✅ <b>TARGET 2 HIT (2R)</b>\n"
-                    f"Symbol: {t['symbol']} {t['timeframe']}\n"
-                    f"Option: {t['option']}\n"
-                    f"Spot Price: {px:.2f} (TP2: {tp2:.2f})"
-                )
+                msg = f"✅✅ <b>TARGET 2 HIT (2R)</b>\nOption: {t['symbol']} {t['option']}"
                 send_telegram(msg)
             if t.get("tp2_hit") and not t.get("tp3_hit") and px >= tp3:
                 t["tp3_hit"] = True
                 t["status"] = "TP3_HIT"
-                msg = (
-                    f"🏆 <b>TARGET 3 HIT (3R - FULL TARGET)</b>\n"
-                    f"Symbol: {t['symbol']} {t['timeframe']}\n"
-                    f"Option: {t['option']}\n"
-                    f"Spot Price: {px:.2f} (TP3: {tp3:.2f})"
-                )
+                msg = f"🏆 <b>TARGET 3 HIT (3R - FULL TARGET)</b>\nOption: {t['symbol']} {t['option']}"
                 send_telegram(msg)
             elif px <= t["sl"] and t.get("status") == "OPEN":
                 t["status"] = "SL_HIT"
-                send_telegram(f"❌ <b>STOP LOSS HIT</b>\n{t['symbol']} {t['option']} @ {px:.2f}")
+                send_telegram(f"❌ <b>STOP LOSS HIT</b>\n{t['symbol']} {t['option']}")
         else:
             if not t.get("tp1_hit") and px <= tp1:
                 t["tp1_hit"] = True
@@ -1290,35 +1277,23 @@ def manage_paper_trades(state: Dict, current_prices: Dict[str, float]):
                 t["status"] = "TP1_HIT"
                 msg = (
                     f"✅ <b>TARGET 1 HIT (1R)</b>\n"
-                    f"Symbol: {t['symbol']} {t['timeframe']}\n"
-                    f"Option: {t['option']}\n"
-                    f"Spot Price: {px:.2f} (TP1: {tp1:.2f})\n"
-                    f"SL moved to Breakeven: {entry:.2f}"
+                    f"Option: {t['symbol']} {t['option']}\n"
+                    f"SL moved to Entry (Breakeven)"
                 )
                 send_telegram(msg)
             if t.get("tp1_hit") and not t.get("tp2_hit") and px <= tp2:
                 t["tp2_hit"] = True
                 t["status"] = "TP2_HIT"
-                msg = (
-                    f"✅✅ <b>TARGET 2 HIT (2R)</b>\n"
-                    f"Symbol: {t['symbol']} {t['timeframe']}\n"
-                    f"Option: {t['option']}\n"
-                    f"Spot Price: {px:.2f} (TP2: {tp2:.2f})"
-                )
+                msg = f"✅✅ <b>TARGET 2 HIT (2R)</b>\nOption: {t['symbol']} {t['option']}"
                 send_telegram(msg)
             if t.get("tp2_hit") and not t.get("tp3_hit") and px <= tp3:
                 t["tp3_hit"] = True
                 t["status"] = "TP3_HIT"
-                msg = (
-                    f"🏆 <b>TARGET 3 HIT (3R - FULL TARGET)</b>\n"
-                    f"Symbol: {t['symbol']} {t['timeframe']}\n"
-                    f"Option: {t['option']}\n"
-                    f"Spot Price: {px:.2f} (TP3: {tp3:.2f})"
-                )
+                msg = f"🏆 <b>TARGET 3 HIT (3R - FULL TARGET)</b>\nOption: {t['symbol']} {t['option']}"
                 send_telegram(msg)
             elif px >= t["sl"] and t.get("status") == "OPEN":
                 t["status"] = "SL_HIT"
-                send_telegram(f"❌ <b>STOP LOSS HIT</b>\n{t['symbol']} {t['option']} @ {px:.2f}")
+                send_telegram(f"❌ <b>STOP LOSS HIT</b>\n{t['symbol']} {t['option']}")
 
 
 # ================== MAIN ==================
@@ -1371,8 +1346,8 @@ def main():
 
             print(
                 f"{sym} {tf} -> {sig.action} | Score={sig.score:.2f} | "
-                f"Entry={sig.entry:.2f} SL={sig.stop_loss:.2f} "
-                f"TP1={sig.target1:.2f} TP2={sig.target2:.2f} TP3={sig.target3:.2f}"
+                f"EstOpt Entry=₹{sig.opt_entry:.0f} SL=₹{sig.opt_sl:.0f} "
+                f"T1=₹{sig.opt_t1:.0f} T2=₹{sig.opt_t2:.0f} T3=₹{sig.opt_t3:.0f}"
             )
             if sig.reasons:
                 print("Reasons:", ", ".join(sig.reasons[:15]))
@@ -1392,23 +1367,18 @@ def main():
                 print(f"[COOLDOWN] {key} skipped for {cfg.cooldown_minutes} min")
             else:
                 msg = (
-                    f"🚀 <b>{sym} {best.timeframe} CONFIRMED SIGNAL</b>\n"
+                    f"🚀 <b>{sym} {int(best.strike)} {best.option_type} ({best.timeframe})</b>\n"
                     f"Action: <b>{best.action}</b>\n"
-                    f"Option: <b>{int(best.strike)} {best.option_type}</b>\n"
                     f"━━━━━━━━━━━━━━━━━━\n"
-                    f"<b>Spot Levels:</b>\n"
-                    f"Entry: {best.entry:.2f} | SL: {best.stop_loss:.2f} (-{best.risk_pts:.1f} pts)\n"
-                    f"T1 (1R): {best.target1:.2f} (+{best.t1_pts:.1f} pts)\n"
-                    f"T2 (2R): {best.target2:.2f} (+{best.t2_pts:.1f} pts)\n"
-                    f"T3 (3R): {best.target3:.2f} (+{best.t3_pts:.1f} pts)\n"
+                    f"<b>Entry: ₹{best.opt_entry:.0f}</b>\n"
+                    f"<b>SL: ₹{best.opt_sl:.0f}</b>\n"
+                    f"<b>T1: ₹{best.opt_t1:.0f}</b>\n"
+                    f"<b>T2: ₹{best.opt_t2:.0f}</b>\n"
+                    f"<b>T3: ₹{best.opt_t3:.0f}</b>\n"
                     f"━━━━━━━━━━━━━━━━━━\n"
-                    f"<b>Est. Option Premium (₹, ~0.50 Delta):</b>\n"
-                    f"Entry: ₹{best.opt_entry:.0f} | SL: ₹{best.opt_sl:.0f}\n"
-                    f"T1: ₹{best.opt_t1:.0f} | T2: ₹{best.opt_t2:.0f} | T3: ₹{best.opt_t3:.0f}\n"
-                    f"━━━━━━━━━━━━━━━━━━\n"
-                    f"CRT: {crt} | Score: {best.score:.2f}\n"
-                    f"Reasons: {', '.join(best.reasons[:15])}\n"
-                    f"Time: {datetime.now(IST).strftime('%d-%b %H:%M IST')}"
+                    f"Score: {best.score:.1f} | CRT: {crt}\n"
+                    f"Time: {datetime.now(IST).strftime('%d-%b %H:%M IST')}\n"
+                    f"<i>(Note: ₹ levels ~0.50 Delta estimate hain; trade se pehle broker par live price check karein.)</i>"
                 )
                 sent = send_telegram(msg)
                 state[key] = {
