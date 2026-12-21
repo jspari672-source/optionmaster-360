@@ -43,7 +43,7 @@ class Config:
     confluence_threshold: float = 6.0
     min_volume_ratio: float = 0.8
     paper_mode: bool = True
-    cooldown_minutes: int = 30
+    cooldown_minutes: int = 15
     asian_start: str = "05:30"
     asian_end: str = "13:30"
     london_open: str = "13:30"
