@@ -4,7 +4,7 @@
   "sent_signals": {
     "SENSEX_CE_10_1": "10:40:29"
   },
-  "last_run": "2026-12-21T09:44:20.112509+05:30",
+  "last_run": "2026-12-21T10:19:54.240544+05:30",
   "NIFTY_5m": {
     "action": "BUY_PUT",
     "time": "2026-12-21T01:16:47.425882+05:30",
@@ -188,6 +188,38 @@
       "tp1_hit": false,
       "tp2_hit": false,
       "tp3_hit": false
+    },
+    {
+      "time": "2026-12-21T10:19:54.240520+05:30",
+      "symbol": "BANKNIFTY",
+      "timeframe": "5m",
+      "action": "BUY_PUT",
+      "option": "63200PE",
+      "entry": 63243.4,
+      "sl": 63496.37,
+      "tp": 62484.48,
+      "tp1": 62990.43,
+      "tp2": 62737.45,
+      "tp3": 62484.48,
+      "partial": 62990.43,
+      "score": 8.25,
+      "reasons": [
+        "EMA9_Below_15_Bear",
+        "EMA10_Below_21_Bear",
+        "WMA_5_10_20_Bear",
+        "Below_SMA20",
+        "Below_VWAP",
+        "Below_POC",
+        "BOS_Bear",
+        "Bear_ChartPattern_Mixed",
+        "Indecision_Candle",
+        "Bull=4.0 Bear=8.2"
+      ],
+      "lots": 3,
+      "status": "OPEN",
+      "tp1_hit": false,
+      "tp2_hit": false,
+      "tp3_hit": false
     }
   ],
   "BANKNIFTY_15m": {
@@ -204,9 +236,9 @@
   },
   "BANKNIFTY": {
     "action": "BUY_PUT",
-    "time": "2026-12-21T09:44:20.112445+05:30",
-    "score": 11.5,
-    "option": "63300PE",
+    "time": "2026-12-21T10:19:54.240463+05:30",
+    "score": 8.25,
+    "option": "63200PE",
     "timeframe": "5m",
     "telegram_sent": true
   },
