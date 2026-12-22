@@ -8,8 +8,8 @@ import numpy as np
 import yfinance as yf
 from datetime import datetime, timezone, timedelta
 
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "YOUR_TELEGRAM_BOT_TOKEN")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "YOUR_TELEGRAM_CHAT_ID")
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "9107159543:AAF5grjOlD0Jp7F_T9Vo05R2Ji7Jt75BXas")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "8614440597 ")
 STATE_FILE = "stock_500_state.json"
 
 MIN_CONFLUENCE_SCORE = 8
