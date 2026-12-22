@@ -1,7 +1,6 @@
 import os
 import json
 import time
-import math
 import requests
 import pandas as pd
 import numpy as np
@@ -9,21 +8,24 @@ import ccxt
 from datetime import datetime, timezone, timedelta
 
 # ==============================================================================
-# CONFIG & SECRETS (GitHub Actions Secrets ya Environment Variables se load honge)
+# CONFIG & SECRETS
 # ==============================================================================
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "9107159543:AAF5grjOlD0Jp7F_T9Vo05R2Ji7Jt75BXas")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "8614440597")
 STATE_FILE = "crypto_master_state.json"
 
-MIN_CONFLUENCE_SCORE = 7        # Confirm signal ke liye minimum score (out of 12+)
-RISK_PERCENT_PER_TRADE = 1.5    # 1-2% Risk Management rule (Batch 17/19/22)
-COOLDOWN_MINUTES = 60           # Same coin par dobara alert na bhejne ka cooldown
-MAX_COINS_PER_RUN = 120         # GitHub Actions timeout se bachne ke liye batch limit
+MIN_CONFLUENCE_SCORE = 8        # Strong confirmed signal filter
+RISK_PERCENT_PER_TRADE = 1.5    # 1-2% Risk rule
+COOLDOWN_MINUTES = 60
+MAX_COINS_PER_RUN = 120
 IST = timezone(timedelta(hours=5, minutes=30))
 
-# ==============================================================================
-# STATE MANAGEMENT (Avoid Duplicate Alerts & Track Open Trades)
-# ==============================================================================
+# Priority Coins (Hamesha sabse pehle scan honge)
+PRIORITY_COINS = [
+    "UNI/USDT", "NEO/USDT", "SAND/USDT", "LTC/USDT", "TRUMP/USDT", "MINA/USDT",
+    "BTC/USDT", "ETH/USDT", "SOL/USDT", "XRP/USDT"
+]
+
 def load_state():
     if os.path.exists(STATE_FILE):
         try:
@@ -37,32 +39,17 @@ def save_state(state):
     with open(STATE_FILE, "w") as f:
         json.dump(state, f, indent=2)
 
-# ==============================================================================
-# TELEGRAM ALERT SENDER
-# ==============================================================================
 def send_telegram(message: str):
     if "YOUR_TELEGRAM" in TELEGRAM_BOT_TOKEN:
         print(message)
         return
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    payload = {
-        "chat_id": TELEGRAM_CHAT_ID,
-        "text": message,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": True,
-    }
     try:
-        r = requests.post(url, json=payload, timeout=15)
-        if r.status_code != 200:
-            print(f"Telegram Error: {r.text}")
+        requests.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": message, "parse_mode": "HTML", "disable_web_page_preview": True}, timeout=15)
     except Exception as e:
         print(f"Telegram Exception: {e}")
 
-# ==============================================================================
-# FETCH ALL COINDCX / COINSWITCH USDT PAIRS
-# ==============================================================================
 def get_coindcx_usdt_pairs():
-    """CoinDCX public API se sabhi active USDT pairs fetch karta hai (CoinSwitch overlap included)."""
     try:
         url = "https://api.coindcx.com/exchange/v1/markets_details"
         res = requests.get(url, timeout=15).json()
@@ -72,296 +59,275 @@ def get_coindcx_usdt_pairs():
                 target = m.get("target_currency_short_name")
                 if target:
                     pairs.add(f"{target}/USDT")
-        return sorted(list(pairs))
-    except Exception as e:
-        print(f"CoinDCX API error: {e}")
-        return ["BTC/USDT", "ETH/USDT", "SOL/USDT", "XRP/USDT", "ADA/USDT", "UNI/USDT", "LTC/USDT", "SAND/USDT", "NEAR/USDT", "DOGE/USDT"]
+        rest = sorted([p for p in pairs if p not in PRIORITY_COINS])
+        return PRIORITY_COINS + rest
+    except Exception:
+        return PRIORITY_COINS
 
 # ==============================================================================
-# TECHNICAL INDICATORS (EMA 9/11/15/21/50, RSI 14, VWAP, BB, ATR, POC)
+# INDICATORS & VOLUME PROFILE
 # ==============================================================================
 def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
-    c, h, l, v = df["close"], df["high"], df["low"], df["volume"]
-
-    # EMAs from all uploaded strategies
+    c, h, l, o, v = df["close"], df["high"], df["low"], df["open"], df["volume"]
     for span in [9, 11, 15, 21, 50]:
         df[f"ema{span}"] = c.ewm(span=span, adjust=False).mean()
-
-    # RSI 14
     delta = c.diff()
     gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
     loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
-    rs = gain / loss.replace(0, np.nan)
-    df["rsi"] = 100 - (100 / (1 + rs))
-
-    # ATR 14
+    df["rsi"] = 100 - (100 / (1 + (gain / loss.replace(0, np.nan))))
     tr = pd.concat([(h - l), (h - c.shift()).abs(), (l - c.shift()).abs()], axis=1).max(axis=1)
     df["atr"] = tr.ewm(alpha=1/14, adjust=False).mean()
-
-    # Bollinger Bands (20, 2)
     df["bb_mid"] = c.rolling(20).mean()
     bb_std = c.rolling(20).std()
     df["bb_up"] = df["bb_mid"] + 2 * bb_std
     df["bb_low"] = df["bb_mid"] - 2 * bb_std
-
-    # Session/Rolling VWAP
     tp = (h + l + c) / 3
     df["vwap"] = (tp * v).rolling(48).sum() / v.rolling(48).sum().replace(0, np.nan)
-
-    # Volume MA & Candle Metrics
     df["vol_ma"] = v.rolling(20).mean()
-    df["body"] = (c - df["open"]).abs()
+    df["body"] = (c - o).abs()
     df["range"] = (h - l).replace(0, np.nan)
     df["upper_wick"] = h - df[["open", "close"]].max(axis=1)
     df["lower_wick"] = df[["open", "close"]].min(axis=1) - l
-    df["is_bull"] = c > df["open"]
-    df["is_bear"] = c < df["open"]
+    df["is_bull"] = c > o
+    df["is_bear"] = c < o
     return df
 
-def calc_volume_profile_poc(df: pd.DataFrame, bins: int = 24):
-    """POC, VAH, VAL approximation (Volume Profile Basics)."""
+def calc_poc(df: pd.DataFrame, bins: int = 24):
     recent = df.tail(60)
-    low_min, high_max = recent["low"].min(), recent["high"].max()
-    if high_max <= low_min:
-        return None, None, None
-    edges = np.linspace(low_min, high_max, bins + 1)
+    lo, hi = recent["low"].min(), recent["high"].max()
+    if hi <= lo:
+        return None
+    edges = np.linspace(lo, hi, bins + 1)
     vol_bins = np.zeros(bins)
     for _, row in recent.iterrows():
-        idx = int(min(bins - 1, max(0, ((row["close"] - low_min) / (high_max - low_min)) * bins)))
+        idx = int(min(bins - 1, max(0, ((row["close"] - lo) / (hi - lo)) * bins)))
         vol_bins[idx] += row["volume"]
-    poc_idx = int(np.argmax(vol_bins))
-    poc = (edges[poc_idx] + edges[poc_idx + 1]) / 2
-    val = edges[max(0, poc_idx - 3)]
-    vah = edges[min(bins, poc_idx + 4)]
-    return poc, vah, val
+    p = int(np.argmax(vol_bins))
+    return (edges[p] + edges[p + 1]) / 2
 
 # ==============================================================================
-# A-TO-Z 209-PHOTO STRATEGY ENGINE (SMC, ICT, CRT/TBS, PATTERNS, CANDLES)
+# FULL 209-PHOTO PATTERN & SMC/ICT ENGINE
 # ==============================================================================
 def analyze_setup(df_15m: pd.DataFrame, df_1h: pd.DataFrame, df_4h: pd.DataFrame):
     df = compute_indicators(df_15m)
     if len(df) < 60 or df["atr"].isna().iloc[-1]:
         return None
 
-    last = df.iloc[-2]   # Closed confirmation candle (Never chase unclosed candle!)
-    prev = df.iloc[-3]
-    p2 = df.iloc[-4]
-    curr_price = df.iloc[-1]["close"]
-    atr = last["atr"]
+    last, prev, p2 = df.iloc[-2], df.iloc[-3], df.iloc[-4]
+    curr_price = float(df.iloc[-1]["close"])
+    atr = float(last["atr"])
+    rb, rr = [], []
+    sb, sr = 0, 0
 
-    reasons_bull, reasons_bear = [], []
-    score_bull, score_bear = 0, 0
-
-    # 1. HTF BIAS (1H + 4H Trend / CRT Range)
+    # --- 1. HTF BIAS & 4H CRT + TBS ---
     h1_ema9 = df_1h["close"].ewm(span=9).mean().iloc[-2]
     h1_ema21 = df_1h["close"].ewm(span=21).mean().iloc[-2]
     if h1_ema9 > h1_ema21:
-        score_bull += 1; reasons_bull.append("1H Uptrend (EMA9>21)")
+        sb += 1; rb.append("1H Uptrend (EMA9>21)")
     elif h1_ema9 < h1_ema21:
-        score_bear += 1; reasons_bear.append("1H Downtrend (EMA9<21)")
+        sr += 1; rr.append("1H Downtrend (EMA9<21)")
 
-    # 4H CRT + TBS (Candle Range Theory & Turtle Body Soup)
     crt_h, crt_l = df_4h["high"].iloc[-3], df_4h["low"].iloc[-3]
-    crt_mid = (crt_h + crt_l) / 2
     if df_4h["low"].iloc[-2] < crt_l and df_4h["close"].iloc[-2] > crt_l:
-        score_bull += 2; reasons_bull.append("4H CRT/TBS SSL Wick Sweep")
+        sb += 2; rb.append("4H CRT/TBS SSL Wick Sweep")
     if df_4h["high"].iloc[-2] > crt_h and df_4h["close"].iloc[-2] < crt_h:
-        score_bear += 2; reasons_bear.append("4H CRT/TBS BSL Wick Sweep")
+        sr += 2; rr.append("4H CRT/TBS BSL Wick Sweep")
 
-    # 2. EMA CROSSOVERS & CONFLUENCE (9/11, 9/15, 10/21, 50)
+    # --- 2. EMA CROSSOVERS (9/11/15/21/50) ---
     if last["ema9"] > last["ema15"] and last["close"] > last["ema50"]:
-        score_bull += 1; reasons_bull.append("EMA 9>15>50 Bullish")
+        sb += 1; rb.append("EMA 9>15>50 Bullish")
     elif last["ema9"] < last["ema15"] and last["close"] < last["ema50"]:
-        score_bear += 1; reasons_bear.append("EMA 9<15<50 Bearish")
-
+        sr += 1; rr.append("EMA 9<15<50 Bearish")
     if prev["ema9"] <= prev["ema11"] and last["ema9"] > last["ema11"]:
-        score_bull += 1; reasons_bull.append("9/11 EMA Bull Cross")
+        sb += 1; rb.append("9/11 EMA Bull Cross")
     if prev["ema9"] >= prev["ema11"] and last["ema9"] < last["ema11"]:
-        score_bear += 1; reasons_bear.append("9/11 EMA Bear Cross")
+        sr += 1; rr.append("9/11 EMA Bear Cross")
 
-    # 3. VWAP & VOLUME PROFILE (POC/VAH/VAL)
-    poc, vah, val = calc_volume_profile_poc(df)
+    # --- 3. VWAP & POC ---
+    poc = calc_poc(df)
     if not np.isnan(last["vwap"]):
         if last["close"] > last["vwap"] and last["low"] <= last["vwap"] * 1.004:
-            score_bull += 1; reasons_bull.append("VWAP Bounce/Support")
+            sb += 1; rb.append("VWAP Bounce")
         elif last["close"] < last["vwap"] and last["high"] >= last["vwap"] * 0.996:
-            score_bear += 1; reasons_bear.append("VWAP Rejection/Resist")
+            sr += 1; rr.append("VWAP Reject")
     if poc and abs(last["close"] - poc) / poc < 0.008:
-        reasons_bull.append(f"Near POC ({poc:.4g})")
-        reasons_bear.append(f"Near POC ({poc:.4g})")
+        rb.append(f"POC Zone ({poc:.4g})"); rr.append(f"POC Zone ({poc:.4g})")
 
-    # 4. MARKET STRUCTURE (BOS / CHoCH / MSS) & LIQUIDITY SWEEP (EQH / EQL)
-    swing_high = df["high"].iloc[-25:-4].max()
-    swing_low = df["low"].iloc[-25:-4].min()
-    if last["close"] > swing_high:
-        score_bull += 2; reasons_bull.append("BOS/MSS Bullish Breakout")
-    elif last["close"] < swing_low:
-        score_bear += 2; reasons_bear.append("BOS/MSS Bearish Breakdown")
+    # --- 4. BOS/CHoCH, LIQUIDITY SWEEP, ORDER BLOCK & FVG/IFVG ---
+    sh = df["high"].iloc[-25:-4].max()
+    sl_zone = df["low"].iloc[-25:-4].min()
+    if last["close"] > sh:
+        sb += 2; rb.append("BOS/MSS Bullish")
+    elif last["close"] < sl_zone:
+        sr += 2; rr.append("BOS/MSS Bearish")
 
-    if last["low"] < swing_low and last["close"] > swing_low and last["lower_wick"] > last["body"] * 1.5:
-        score_bull += 2; reasons_bull.append("SSL Liquidity Sweep + Reclaim")
-    if last["high"] > swing_high and last["close"] < swing_high and last["upper_wick"] > last["body"] * 1.5:
-        score_bear += 2; reasons_bear.append("BSL Liquidity Sweep + Reject")
+    if last["low"] < sl_zone and last["close"] > sl_zone and last["lower_wick"] > last["body"] * 1.4:
+        sb += 2; rb.append("SSL Liquidity Sweep")
+    if last["high"] > sh and last["close"] < sh and last["upper_wick"] > last["body"] * 1.4:
+        sr += 2; rr.append("BSL Liquidity Sweep")
 
-    # 5. FAIR VALUE GAP (FVG) & IFVG CHECK
-    bull_fvg = p2["high"] < last["low"]
-    bear_fvg = p2["low"] > last["high"]
-    if bull_fvg and (last["low"] - p2["high"]) > 0.1 * atr:
-        score_bull += 1; reasons_bull.append("Strong Bullish FVG")
-    if bear_fvg and (p2["low"] - last["high"]) > 0.1 * atr:
-        score_bear += 1; reasons_bear.append("Strong Bearish FVG")
+    if p2["high"] < last["low"] and (last["low"] - p2["high"]) > 0.1 * atr:
+        sb += 1; rb.append("Bullish FVG")
+    if p2["low"] > last["high"] and (p2["low"] - last["high"]) > 0.1 * atr:
+        sr += 1; rr.append("Bearish FVG")
 
-    # 6. FIBONACCI 61.8% GOLDEN POCKET
-    fib_range = swing_high - swing_low
-    if fib_range > 0:
-        fib_618 = swing_high - 0.618 * fib_range
-        if abs(last["low"] - fib_618) / fib_range < 0.08 and last["is_bull"]:
-            score_bull += 1; reasons_bull.append("61.8% Fib Golden Pocket")
-        fib_618_bear = swing_low + 0.618 * fib_range
-        if abs(last["high"] - fib_618_bear) / fib_range < 0.08 and last["is_bear"]:
-            score_bear += 1; reasons_bear.append("61.8% Fib Bear Retest")
+    # Bullish/Bearish Order Block retest
+    ob_bull = df[(df["is_bear"]) & (df["close"].shift(-1) > df["high"])].tail(1)
+    if not ob_bull.empty and ob_bull["low"].iloc[0] <= last["low"] <= ob_bull["high"].iloc[0] and last["is_bull"]:
+        sb += 2; rb.append("Bullish OB Retest")
+    ob_bear = df[(df["is_bull"]) & (df["close"].shift(-1) < df["low"])].tail(1)
+    if not ob_bear.empty and ob_bear["low"].iloc[0] <= last["high"] <= ob_bear["high"].iloc[0] and last["is_bear"]:
+        sr += 2; rr.append("Bearish OB Retest")
 
-    # 7. CANDLESTICK PATTERNS (All 20 Patterns from Uploaded Charts)
-    # Hammer / Dragonfly Doji / Pin Bar
-    if last["lower_wick"] >= 2.0 * last["body"] and last["upper_wick"] <= 0.6 * last["body"] and last["is_bull"]:
-        score_bull += 1; reasons_bull.append("Hammer/Pin Bar/Dragonfly")
-    # Shooting Star / Gravestone Doji
-    if last["upper_wick"] >= 2.0 * last["body"] and last["lower_wick"] <= 0.6 * last["body"] and last["is_bear"]:
-        score_bear += 1; reasons_bear.append("Shooting Star/Gravestone")
-    # Bullish/Bearish Engulfing + Strong Confirmation (close above red open)
+    # --- 5. FIBONACCI 61.8% GOLDEN POCKET ---
+    rng = sh - sl_zone
+    if rng > 0:
+        if abs(last["low"] - (sh - 0.618 * rng)) / rng < 0.08 and last["is_bull"]:
+            sb += 1; rb.append("61.8% Fib Golden Pocket")
+        if abs(last["high"] - (sl_zone + 0.618 * rng)) / rng < 0.08 and last["is_bear"]:
+            sr += 1; rr.append("61.8% Fib Bear Retest")
+
+    # --- 6. ALL 20+ CANDLESTICK PATTERNS ---
+    # Hammer / Pin Bar / Dragonfly Doji
+    if last["lower_wick"] >= 2.0 * last["body"] and last["upper_wick"] <= 0.6 * last["body"]:
+        if last["is_bull"]: sb += 1; rb.append("Hammer/Pin Bar/Dragonfly")
+        else: sr += 1; rr.append("Hanging Man")
+    # Shooting Star / Inverted Hammer / Gravestone Doji
+    if last["upper_wick"] >= 2.0 * last["body"] and last["lower_wick"] <= 0.6 * last["body"]:
+        if last["is_bear"]: sr += 1; rr.append("Shooting Star/Gravestone")
+        else: sb += 1; rb.append("Inverted Hammer")
+    # Engulfing (Full Open Close rule)
     if prev["is_bear"] and last["is_bull"] and last["close"] > prev["open"] and last["open"] <= prev["close"]:
-        score_bull += 2; reasons_bull.append("Bullish Engulfing (Full Open Close)")
+        sb += 2; rb.append("Bullish Engulfing")
     if prev["is_bull"] and last["is_bear"] and last["close"] < prev["open"] and last["open"] >= prev["close"]:
-        score_bear += 2; reasons_bear.append("Bearish Engulfing (Full Open Close)")
+        sr += 2; rr.append("Bearish Engulfing")
+    # Harami / Inside Bar
+    if last["high"] < prev["high"] and last["low"] > prev["low"]:
+        if prev["is_bear"] and last["is_bull"]: sb += 1; rb.append("Bullish Harami/Inside Bar")
+        elif prev["is_bull"] and last["is_bear"]: sr += 1; rr.append("Bearish Harami/Inside Bar")
+    # Piercing Line / Dark Cloud Cover
+    mid_prev = (prev["open"] + prev["close"]) / 2
+    if prev["is_bear"] and last["is_bull"] and last["open"] < prev["close"] and last["close"] > mid_prev:
+        sb += 1; rb.append("Piercing Line")
+    if prev["is_bull"] and last["is_bear"] and last["open"] > prev["close"] and last["close"] < mid_prev:
+        sr += 1; rr.append("Dark Cloud Cover")
+    # Morning Star / Evening Star (3-candle)
+    if p2["is_bear"] and prev["body"] < 0.4 * prev["range"] and last["is_bull"] and last["close"] > (p2["open"] + p2["close"]) / 2:
+        sb += 2; rb.append("Morning Star")
+    if p2["is_bull"] and prev["body"] < 0.4 * prev["range"] and last["is_bear"] and last["close"] < (p2["open"] + p2["close"]) / 2:
+        sr += 2; rr.append("Evening Star")
+    # Three Inside Up / Down
+    if p2["is_bear"] and prev["is_bull"] and prev["high"] < p2["high"] and prev["low"] > p2["low"] and last["close"] > p2["high"]:
+        sb += 2; rb.append("Three Inside Up")
+    if p2["is_bull"] and prev["is_bear"] and prev["high"] < p2["high"] and prev["low"] > p2["low"] and last["close"] < p2["low"]:
+        sr += 2; rr.append("Three Inside Down")
+    # Tweezer Top / Bottom
+    if abs(last["low"] - prev["low"]) <= 0.15 * atr and prev["is_bear"] and last["is_bull"]:
+        sb += 1; rb.append("Tweezer Bottom")
+    if abs(last["high"] - prev["high"]) <= 0.15 * atr and prev["is_bull"] and last["is_bear"]:
+        sr += 1; rr.append("Tweezer Top")
     # Marubozu
     if last["body"] > 0.8 * last["range"]:
-        if last["is_bull"]:
-            score_bull += 1; reasons_bull.append("Bullish Marubozu")
-        else:
-            score_bear += 1; reasons_bear.append("Bearish Marubozu")
+        if last["is_bull"]: sb += 1; rb.append("Bullish Marubozu")
+        else: sr += 1; rr.append("Bearish Marubozu")
     # Three White Soldiers / Three Black Crows
     if p2["is_bull"] and prev["is_bull"] and last["is_bull"] and last["close"] > prev["close"] > p2["close"]:
-        score_bull += 1; reasons_bull.append("Three White Soldiers")
+        sb += 1; rb.append("Three White Soldiers")
     if p2["is_bear"] and prev["is_bear"] and last["is_bear"] and last["close"] < prev["close"] < p2["close"]:
-        score_bear += 1; reasons_bear.append("Three Black Crows")
+        sr += 1; rr.append("Three Black Crows")
 
-    # 8. RSI 14 & BOLLINGER BANDS
-    if last["rsi"] > 50 and prev["rsi"] <= 50:
-        score_bull += 1; reasons_bull.append("RSI 50 Bull Cross")
-    elif last["rsi"] < 50 and prev["rsi"] >= 50:
-        score_bear += 1; reasons_bear.append("RSI 50 Bear Cross")
-    if last["low"] <= last["bb_low"] and last["is_bull"]:
-        score_bull += 1; reasons_bull.append("BB Lower Band Reversal")
-    if last["high"] >= last["bb_up"] and last["is_bear"]:
-        score_bear += 1; reasons_bear.append("BB Upper Band Rejection")
+    # --- 7. CHART PATTERNS (Double Top/Bottom, Wedges, Flags, Triangles) ---
+    lows_30 = df["low"].iloc[-30:-2]
+    highs_30 = df["high"].iloc[-30:-2]
+    # Double Bottom / Double Top
+    if abs(lows_30.nsmallest(2).iloc[0] - lows_30.nsmallest(2).iloc[1]) / curr_price < 0.008 and last["close"] > sh * 0.995 and last["is_bull"]:
+        sb += 2; rb.append("Double Bottom (W)")
+    if abs(highs_30.nlargest(2).iloc[0] - highs_30.nlargest(2).iloc[1]) / curr_price < 0.008 and last["close"] < sl_zone * 1.005 and last["is_bear"]:
+        sr += 2; rr.append("Double Top (M)")
+    # Ascending / Descending Triangle & Wedges (compression check)
+    recent_h_slope = df["high"].iloc[-12:-2].iloc[-1] - df["high"].iloc[-12:-2].iloc[0]
+    recent_l_slope = df["low"].iloc[-12:-2].iloc[-1] - df["low"].iloc[-12:-2].iloc[0]
+    if abs(recent_h_slope) < 0.5 * atr and recent_l_slope > 0 and last["close"] > df["high"].iloc[-12:-2].max():
+        sb += 2; rb.append("Ascending Triangle Breakout")
+    if abs(recent_l_slope) < 0.5 * atr and recent_h_slope < 0 and last["close"] < df["low"].iloc[-12:-2].min():
+        sr += 2; rr.append("Descending Triangle Breakdown")
+    if recent_h_slope < 0 and recent_l_slope < 0 and recent_l_slope > recent_h_slope and last["is_bull"]:
+        sb += 1; rb.append("Falling Wedge Bullish")
+    if recent_h_slope > 0 and recent_l_slope > 0 and recent_h_slope < recent_l_slope and last["is_bear"]:
+        sr += 1; rr.append("Rising Wedge Bearish")
 
-    # 9. VOLUME CONFIRMATION & FAKEOUT FILTER
+    # --- 8. RSI 14, BOLLINGER BANDS & VOLUME ---
+    if last["rsi"] > 50 and prev["rsi"] <= 50: sb += 1; rb.append("RSI 50 Bull Cross")
+    elif last["rsi"] < 50 and prev["rsi"] >= 50: sr += 1; rr.append("RSI 50 Bear Cross")
+    if last["low"] <= last["bb_low"] and last["is_bull"]: sb += 1; rb.append("BB Lower Reversal")
+    if last["high"] >= last["bb_up"] and last["is_bear"]: sr += 1; rr.append("BB Upper Rejection")
     if last["volume"] > 1.2 * last["vol_ma"]:
-        if last["is_bull"]:
-            score_bull += 1; reasons_bull.append("High Vol Confirmation")
-        else:
-            score_bear += 1; reasons_bear.append("High Vol Sell Pressure")
-    else:
-        # Low volume fakeout protection
-        score_bull -= 1 if last["close"] > swing_high else 0
-        score_bear -= 1 if last["close"] < swing_low else 0
+        if last["is_bull"]: sb += 1; rb.append("High Vol Confirm")
+        else: sr += 1; rr.append("High Vol Sell Confirm")
 
-    # 10. FINAL DECISION (Wait / Trade Filter)
-    if score_bull >= MIN_CONFLUENCE_SCORE and score_bull > score_bear:
-        entry = curr_price
+    # --- 9. FINAL SIGNAL ---
+    if sb >= MIN_CONFLUENCE_SCORE and sb > sr:
         sl = min(last["low"], prev["low"]) - 0.5 * atr
-        risk = max(entry - sl, 0.5 * atr)
-        return {
-            "side": "BUY / LONG",
-            "score": score_bull,
-            "entry": entry,
-            "sl": sl,
-            "tp1": entry + 1.5 * risk,
-            "tp2": entry + 2.5 * risk,
-            "tp3": entry + 3.5 * risk,
-            "rsi": last["rsi"],
-            "reasons": reasons_bull,
-        }
-    elif score_bear >= MIN_CONFLUENCE_SCORE and score_bear > score_bull:
-        entry = curr_price
+        risk = max(curr_price - sl, 0.5 * atr)
+        return {"side": "BUY / LONG", "score": sb, "entry": curr_price, "sl": sl,
+                "tp1": curr_price + 1.5 * risk, "tp2": curr_price + 2.5 * risk, "tp3": curr_price + 3.5 * risk,
+                "rsi": last["rsi"], "reasons": rb}
+    elif sr >= MIN_CONFLUENCE_SCORE and sr > sb:
         sl = max(last["high"], prev["high"]) + 0.5 * atr
-        risk = max(sl - entry, 0.5 * atr)
-        return {
-            "side": "SELL / SHORT",
-            "score": score_bear,
-            "entry": entry,
-            "sl": sl,
-            "tp1": entry - 1.5 * risk,
-            "tp2": entry - 2.5 * risk,
-            "tp3": entry - 3.5 * risk,
-            "rsi": last["rsi"],
-            "reasons": reasons_bear,
-        }
+        risk = max(sl - curr_price, 0.5 * atr)
+        return {"side": "SELL / SHORT", "score": sr, "entry": curr_price, "sl": sl,
+                "tp1": curr_price - 1.5 * risk, "tp2": curr_price - 2.5 * risk, "tp3": curr_price - 3.5 * risk,
+                "rsi": last["rsi"], "reasons": rr}
     return None
 
-# ==============================================================================
-# MAIN RUNNER
-# ==============================================================================
 def main():
     state = load_state()
     exchange = ccxt.kucoin({"enableRateLimit": True})
     pairs = get_coindcx_usdt_pairs()
-    print(f"Total CoinDCX/CoinSwitch USDT pairs found: {len(pairs)}")
-
     offset = state.get("scan_offset", 0)
-    batch = pairs[offset : offset + MAX_COINS_PER_RUN]
-    if not batch:
-        offset = 0
-        batch = pairs[:MAX_COINS_PER_RUN]
+    batch = pairs[offset : offset + MAX_COINS_PER_RUN] or pairs[:MAX_COINS_PER_RUN]
     state["scan_offset"] = (offset + MAX_COINS_PER_RUN) % max(len(pairs), 1)
-
     now_ts = time.time()
-    signals_sent = 0
+    sent = 0
 
     for symbol in batch:
-        last_ts = state["last_alerts"].get(symbol, 0)
-        if now_ts - last_ts < COOLDOWN_MINUTES * 60:
+        if now_ts - state["last_alerts"].get(symbol, 0) < COOLDOWN_MINUTES * 60:
             continue
         try:
-            ohlcv_15m = exchange.fetch_ohlcv(symbol, "15m", limit=100)
-            ohlcv_1h = exchange.fetch_ohlcv(symbol, "1h", limit=60)
-            ohlcv_4h = exchange.fetch_ohlcv(symbol, "4h", limit=30)
-            if len(ohlcv_15m) < 60 or len(ohlcv_1h) < 30 or len(ohlcv_4h) < 10:
-                continue
-
             cols = ["ts", "open", "high", "low", "close", "volume"]
-            df_15m = pd.DataFrame(ohlcv_15m, columns=cols)
-            df_1h = pd.DataFrame(ohlcv_1h, columns=cols)
-            df_4h = pd.DataFrame(ohlcv_4h, columns=cols)
-
-            sig = analyze_setup(df_15m, df_1h, df_4h)
+            d15 = pd.DataFrame(exchange.fetch_ohlcv(symbol, "15m", limit=100), columns=cols)
+            d1h = pd.DataFrame(exchange.fetch_ohlcv(symbol, "1h", limit=60), columns=cols)
+            d4h = pd.DataFrame(exchange.fetch_ohlcv(symbol, "4h", limit=30), columns=cols)
+            if len(d15) < 60 or len(d1h) < 30 or len(d4h) < 10:
+                continue
+            sig = analyze_setup(d15, d1h, d4h)
             if sig:
                 now_ist = datetime.now(IST).strftime("%d-%b %I:%M %p IST")
                 msg = (
-                    f"🚀 <b>CRYPTO CONFIRMED SIGNAL</b>\n"
+                    f"🚀 <b>CRYPTO A-TO-Z CONFIRMED SIGNAL</b>\n"
                     f"🪙 <b>Coin:</b> {symbol} | <b>{sig['side']}</b>\n"
-                    f"⭐ <b>Confluence Score:</b> {sig['score']}/12+\n"
+                    f"⭐ <b>Score:</b> {sig['score']} (209-Photo Engine)\n"
                     f"⏰ <b>Time:</b> {now_ist}\n"
                     f"━━━━━━━━━━━━━━━━━━\n"
                     f"🎯 <b>Entry:</b> <code>{sig['entry']:.6g}</code>\n"
-                    f"🛑 <b>Stop Loss:</b> <code>{sig['sl']:.6g}</code>\n"
+                    f"🛑 <b>SL:</b> <code>{sig['sl']:.6g}</code>\n"
                     f"✅ <b>TP1 (1.5R):</b> <code>{sig['tp1']:.6g}</code>\n"
                     f"✅ <b>TP2 (2.5R):</b> <code>{sig['tp2']:.6g}</code>\n"
                     f"✅ <b>TP3 (3.5R):</b> <code>{sig['tp3']:.6g}</code>\n"
                     f"━━━━━━━━━━━━━━━━━━\n"
                     f"📊 <b>RSI(14):</b> {sig['rsi']:.1f}\n"
                     f"🧠 <b>Matched Rules:</b>\n• " + "\n• ".join(sig["reasons"]) + "\n"
-                    f"⚠️ <i>Risk {RISK_PERCENT_PER_TRADE}% max | Shift SL to Entry at TP1</i>"
+                    f"⚠️ <i>Risk {RISK_PERCENT_PER_TRADE}% | 2x-3x Isolated | SL→Entry at TP1</i>"
                 )
                 send_telegram(msg)
                 state["last_alerts"][symbol] = now_ts
-                signals_sent += 1
+                sent += 1
         except Exception:
             continue
 
     save_state(state)
-    print(f"Scan complete. Batch scanned: {len(batch)}, Signals sent: {signals_sent}")
+    print(f"Crypto done. Scanned: {len(batch)}, Sent: {sent}")
 
 if __name__ == "__main__":
     main()
